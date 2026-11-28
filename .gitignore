@@ -1,0 +1,17 @@
+/artifacts/
+/dist/
+*.pdb
+*.dmp
+*.etl
+*.log
+*.tmp
+.env*
+settings.xml
+wake-pending.txt
+show-panel
+selftest.txt
+*.lnk
+/.vs/
+/bin/
+/obj/
+/docs/images/panel-*-260.png
