@@ -55,7 +55,7 @@ Use [the Stream Deck and CLI guide](docs/en/stream-deck.md) for commands, exit c
 
 AlienNap has no telemetry, update checker, or external network features. CLI traffic stays on a local Windows pipe restricted to the same user and interactive session. Settings and logs stay in `%LOCALAPPDATA%\AlienNap`. Logs are minimized in this beta. Older logs and settings can contain local paths and device identities. See [SECURITY.md](SECURITY.md) before sharing diagnostics.
 
-- **Beta.2 hardware:** The maintainer reported ordinary use on the tested AW3426DW setup without issues. That report does not cover individual stress or compatibility tests.
+- **Beta.2 hardware:** The maintainer reported about two days of ordinary use without issues. The safety check, recovery after ending the app or the helper, reuse of saved configurations when toggling the AV receiver and after a PC restart, and CLI Sleep/Wake overlap passed on the tested setup. A roughly 90-second ordinary Windows lock caused no new Off. Locking during an in-flight Off and switching Windows users remain unverified. See the [hardware results](docs/en/operation.md#verification-and-known-limitations).
 - **Beta.1 hardware:** The maintainer verified both UI languages, Stream Deck integration, and automatic off and wake.
 - **Beta.2 self-tests:** 366 checks passed on the same executable as the hardware-used build. The fixtures perform no monitor writes. See the [operation guide](docs/en/operation.md#verification-and-known-limitations) for remaining hardware checks and limitations.
 

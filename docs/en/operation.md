@@ -20,13 +20,24 @@ Open **Verified display configurations**. Select a row to see its target monitor
 
 ## Verification and known limitations
 
-The maintainer reported ordinary use of beta.2 on the tested AW3426DW setup without issues. The 366 self-tests passed on a byte-identical executable. They exercise simulated display and DDC scenarios and perform no monitor writes. Beta.1 checks of both UI languages, Stream Deck, and automatic off and wake apply to beta.1.
+### Confirmed on beta.2 hardware
 
-The following targeted beta.2 hardware checks have no separate PASS recorded:
+The maintainer reported the following results on their AW3426DW setup.
 
-- AV receiver on → off → on across saved configurations, identity stability after reboot, and a topology change while Off is pending or the monitor is already off.
-- Independent recovery after unexpected app or helper exit, Wake during an outstanding Sleep, expired CLI sleep, prevention of immediate re-sleep in the same screen saver, and Windows lock or console/session switching.
-- External wake notifications, mixed DPI, Windows notification rendering, screen sharing, DDPM/AWCC coexistence, other adapter or driver combinations, and extended soak testing.
+- About two days of ordinary use without issues. The safety check completed successfully, and PowerNap cancellation and wake worked.
+- Terminating the main app triggered independent recovery. The helper exited afterward, and AlienNap restarted normally.
+- Terminating only the helper triggered automatic recovery by the main app. The monitor stayed on for about four minutes while the same screen saver remained active.
+- Turning the AV receiver on and off switched between saved configurations. The configurations survived a PC restart.
+- An ordinary Windows lock lasted about 90 seconds with no new Off. The log recorded both `SessionLock` and `SessionUnlock`.
+- CLI Wake was accepted before the Sleep result. The log recorded `Rejected sleep`, `wake verified`, final `Completed wake`, and successful brightness readback at 30%.
+
+All 366 self-tests passed on a byte-identical executable. The fixtures exercise simulated display and DDC scenarios and perform no monitor writes. Both UI languages, Stream Deck integration, and automatic off and wake also have separate beta.1 hardware results.
+
+### Beta.2 hardware scenarios still unverified
+
+- Locking Windows during an in-flight Off request, disconnecting from the physical console, and switching to another Windows user or session.
+- Changing the display topology while Off is pending or while the monitor is already off. The receiver switching check covered reuse of saved configurations.
+- Expired CLI sleep, dedicated external wake notification tests, mixed DPI, Windows notification rendering, screen sharing, DDPM/AWCC coexistence, other adapter and driver combinations, and dedicated extended stress testing.
 
 Limits that may affect ordinary use:
 
