@@ -20,6 +20,7 @@ Keep `AlienNap.exe` and `AlienNap.exe.config` together and run the EXE from a di
 
 - Use the AW3426DW with DDC/CI available over the current connection. Display adapters, docks, KVMs or drivers may affect it. Other monitor models, including the AW3423DWF, are outside the supported scope.
 - Normal operation uses a standard Windows user token in the active physical console session. The beta rejects elevated launches and remote sessions. Run a single version of AlienNap at a time.
+- Hardware validation covers one user at the local console. User/session switching and physical-console disconnect remain unverified. Confirm wake and quit AlienNap before making those transitions.
 - Use the executable's full path from its extracted folder for startup and shortcuts. See [SECURITY.md](SECURITY.md) for path alias and shared-PC limitations.
 - The beta EXE is unsigned. Windows may warn about the download. SHA-256 checks the received file against a trusted reference. Keep Windows security protections enabled.
 - In Settings / Connections, select the Windows display language, Japanese, or English. The selection applies on the next launch. Old settings remain readable.
@@ -55,7 +56,8 @@ Use [the Stream Deck and CLI guide](docs/en/stream-deck.md) for commands, exit c
 
 AlienNap has no telemetry, update checker, or external network features. CLI traffic stays on a local Windows pipe restricted to the same user and interactive session. Settings and logs stay in `%LOCALAPPDATA%\AlienNap`. Logs are minimized in this beta. Older logs and settings can contain local paths and device identities. See [SECURITY.md](SECURITY.md) before sharing diagnostics.
 
-- **Beta.2 hardware:** The maintainer reported about two days of ordinary use without issues. The safety check, recovery after ending the app or the helper, reuse of saved configurations when toggling the AV receiver and after a PC restart, and CLI Sleep/Wake overlap passed on the tested setup. A roughly 90-second ordinary Windows lock caused no new Off. Locking during an in-flight Off and switching Windows users remain unverified. See the [hardware results](docs/en/operation.md#verification-and-known-limitations).
+- **Beta.2 hardware:** The maintainer reported about two days of ordinary use without issues. The safety check, recovery after ending the app or the helper, saved receiver configurations after switching and restart, and CLI Sleep/Wake overlap passed. Ordinary lock caused no new Off, and lock during an outstanding Sleep rejected the request. A receiver-switching trial during Sleep canceled Off before sending and confirmed wake. The precise topology notification receipt time remains unverified. See the [hardware results](docs/en/operation.md#verification-and-known-limitations).
+- **Receiver switching after Off:** The monitor stayed off until the screen saver ended, then power On and 30% brightness were confirmed, following the intended behavior.
 - **Beta.1 hardware:** The maintainer verified both UI languages, Stream Deck integration, and automatic off and wake.
 - **Beta.2 self-tests:** 366 checks passed on the same executable as the hardware-used build. The fixtures perform no monitor writes. See the [operation guide](docs/en/operation.md#verification-and-known-limitations) for remaining hardware checks and limitations.
 

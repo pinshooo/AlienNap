@@ -15,7 +15,7 @@ Both versions share settings, logs, and the pending wake record in `%LOCALAPPDAT
 
 1. Keep the upgrade backup and the monitor's physical power button accessible. Start with PowerNap disabled. Check SDR brightness readback, blocked brightness writes in HDR, both UI languages, and the icon in the title bar, tray, notifications, and Stream Deck shortcuts. Check mixed DPI if available.
 2. Check the safety test and manual sleep and wake. Verify independent recovery after an interrupted UI and expired CLI sleep commands in a test environment with physical access to the target. Check that other displays, window positions, and display settings are preserved.
-3. Check the screen saver and PowerNap, connection changes, external wake notifications, and screen sharing with the connection setup you will use. On a shared PC, also check account and session switching with all displays awake.
+3. Check the screen saver and PowerNap, connection changes, external wake notifications, and screen sharing with the connection setup you will use. Beta hardware scope covers one local-console user. Account/session switching and console disconnect remain unverified limitations. See the [operation guide](operation.md#verification-and-known-limitations).
 4. Stop if wake cannot be confirmed. Keep the wake record, use the physical power button, and wait for the record to clear before further tests or rollback.
 
 ## Roll back to 1.3.0 or beta.1

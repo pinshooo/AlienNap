@@ -2,6 +2,10 @@
 
 This beta targets a single active Windows 11 x64 console session, with a standard user token. The command and wake pipes both check account and session, reject remote clients and use first-instance ownership. AlienNap also checks the server process image path. A separately launched worker must receive a request from a verified process. Independent recovery matches the monitor and sleep request under DDC and record exclusion. Off requires an unlocked physical console and a live helper at the final guard. A cancellation arriving after that guard can only be handled by recovery after the driver operation.
 
+Beta hardware validation covers one user at the local console. Recovery across user/session switching or physical-console disconnect is unverified. Confirm the display is on and the pending record has cleared, then quit AlienNap before making those transitions.
+
+Beta版の実機検証対象は、単一ユーザーのローカルコンソール環境です。別ユーザー・セッションへの切り替えや物理コンソール離脱をまたぐ復帰動作は未検証です。切り替える場合は画面の点灯と未復帰記録の解消を確認し、AlienNapを終了してから操作してください。
+
 Saved configurations keep the AW3426DW identity and a digest of the verified display configuration in the per-user settings. The worker checks the current route, device identity, EDID and layout under the DDC lock before Off. Incomplete route information holds Off. Recovery continues to use the device and request in the pending wake record. Windows route enumeration and the DDC driver write are separate operations, so a hot-plug can still race with the write.
 
 保存済み構成には対象AW3426DWの識別子と表示構成の照合用ハッシュが含まれます。ワーカーはDDC排他内で、消灯直前に経路・機器ID・EDID・配置を確認します。表示経路の情報が不完全な場合は消灯を保留し、復帰には未復帰記録の機器IDと要求IDを使います。Windowsの表示列挙とドライバーへのDDC書き込みの間に接続が変わる余地は残ります。
