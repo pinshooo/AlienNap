@@ -29,11 +29,12 @@ $allowed = @(
     'assets/AlienNap.ico','assets/AlienNap.png','assets/README.md',
     'src/App.cs','src/AssemblyInfo.cs','src/Control.cs','src/Core.cs','src/ExternalSignals.cs',
     'src/History.cs','src/Language.cs','src/Native.cs','src/ProcessBoundary.cs','src/Recovery.cs',
+    'src/ProofProfiles.cs','src/ProofProfilesWindow.cs',
     'src/Tests.cs','src/UiPreview.cs','src/app.manifest','src/AlienNap.exe.config',
     'scripts/build.ps1','scripts/package.ps1','scripts/New-StreamDeckShortcuts.ps1',
-    'docs/en/stream-deck.md','docs/en/troubleshooting.md','docs/en/upgrade-rollback.md',
+    'docs/en/operation.md','docs/en/stream-deck.md','docs/en/troubleshooting.md','docs/en/upgrade-rollback.md',
     'docs/en/release-checklist.md',
-    'docs/ja/stream-deck.md','docs/ja/troubleshooting.md','docs/ja/upgrade-rollback.md','docs/ja/git-identity.md',
+    'docs/ja/operation.md','docs/ja/stream-deck.md','docs/ja/troubleshooting.md','docs/ja/upgrade-rollback.md','docs/ja/git-identity.md',
     'docs/images/panel-en-410.png','docs/images/panel-ja-410.png'
 )
 foreach ($name in $allowed) { $items[$name] = Join-Path $root $name }

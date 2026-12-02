@@ -42,6 +42,9 @@ static class Entry {
   if(args.Length==3&&args[0]=="--internal")return RunChild(args[1],args[2]);
   if(args.Length==4&&args[0]=="--selftest"&&args[1]=="guardian")
    return TestGuardian.Run(args[2],1500,0,0,()=>args[3]=="success");
+  if(args.Length==3&&args[0]=="--selftest"&&args[1]=="hold")return Tests.HoldFixture(args[2]);
+  if(args.Length==6&&args[0]=="--selftest"&&args[1]=="watch-guardian")return Tests.WatchGuardianFixture(args[2],args[3],args[4],args[5]);
+  if(args.Length==4&&args[0]=="--selftest"&&args[1]=="log-writer")return Tests.LogWriterFixture(args[2],args[3]);
   if(args.Length==3&&args[0]=="--selftest"&&args[1]=="screenshots")return UiPreview.Save(args[2]);
   if(args.Length==3&&args[0]=="--selftest"&&args[1]=="peer")return Tests.PeerFixture(args[2]);
   if(args.Length>0&&args[0]=="--selftest")return Tests.Run();
@@ -63,20 +66,23 @@ static class Entry {
   }
  }
  static int RunChild(string role,string ticket){
-  string request=ChildRequest.Receive(ticket);
+  uint parentPid;
+  string request=ChildRequest.Receive(ticket,out parentPid);
   if(request==null)return (int)ControlResult.Rejected;
   if(role=="audit")return request=="fixture"?0:1;
   string[] fields=request.Split('\n');
-  if(role=="guardian"&&fields.Length==3){
+  if(role=="guardian"&&(fields.Length==3||fields.Length==4)){
    UiLanguage.Select(fields[2]);
-   return Client.Rescue(fields[0],fields[1]);
+   bool watch=fields.Length==4&&fields[3]=="watch";
+   return watch?Client.WatchRescue(fields[0],fields[1],parentPid):Client.Rescue(fields[0],fields[1]);
   }
   int value,deadline;
-  if(role!="worker"||fields.Length!=5||!int.TryParse(fields[2],out value)||!int.TryParse(fields[3],out deadline))
+  if(role!="worker"||(fields.Length<5||fields.Length>7)||!int.TryParse(fields[2],out value)||!int.TryParse(fields[3],out deadline))
    return (int)ControlResult.Invalid;
   UiLanguage.Select(fields[4]);
+  string requestId=fields.Length>=6?fields[5]:null;
   var command=fields[1].Length==0?new[]{"--worker",fields[0]}:new[]{"--worker",fields[0],fields[1],fields[2]};
-  return Worker.Run(command,deadline);
+  return Worker.Run(command,deadline,requestId,fields.Length==7?fields[6]:null);
  }
  static int RunApp(string[] args){
    Exception languageError;
@@ -89,7 +95,7 @@ static class Entry {
     app.DispatcherUnhandledException+=(s,e)=>{win.ReportUnexpected(e.Exception);e.Handled=true;};
     return app.Run(win);
    }catch(Exception error){
-    Store.Log(UiLanguage.Text("初期化失敗: ")+error);
+    Store.Log(UiLanguage.Text("初期化失敗: ")+Store.FormatException(error));
     Exception settingsError;
     if((bool?)Store.Load(out settingsError).Attribute("notifications")!=false){
      try{
@@ -103,7 +109,7 @@ static class Entry {
        timer.Start();
        Dispatcher.PushFrame(frame);
       }
-     }catch(Exception notificationError){Store.Log(UiLanguage.Text("初期化失敗の通知: ")+notificationError.Message);}
+     }catch(Exception notificationError){Store.Log(UiLanguage.Text("初期化失敗の通知: ")+Store.FormatException(notificationError));}
     }
     return 1;
    }
@@ -136,13 +142,20 @@ sealed class Panel:Window {
  readonly TextBox[] presetInputs = new TextBox[4];
  double windowWidth, windowHeight;
  HistoryWindow historyWindow;
- string savedConnection, savedStopReason;
+ ProofProfilesWindow profilesWindow;
+ ProofProfiles proofs;
+ ProofConfiguration observedConfiguration;
+ string savedStopReason;
+ bool migrateProofs;
+ TimeSpan topologySettlesAt;
+  readonly DisplayChangeNotification displayChanges=new DisplayChangeNotification();
  string sleepIdentity="";
  readonly WakeRetry recovery=new WakeRetry();
  readonly PendingCleanup cleanup=new PendingCleanup();
  readonly DetectionRetry detection=new DetectionRetry();
  readonly MonitorHealth health=new MonitorHealth();
  readonly PowerSignals powerSignals=new PowerSignals();
+ readonly SessionAvailability sessionState=new SessionAvailability();
  readonly ProofTargetChange proofTargetChange=new ProofTargetChange();
  readonly AlertEpisodes alerts=new AlertEpisodes();
  readonly Exception settingsLoadError;
@@ -166,6 +179,9 @@ sealed class Panel:Window {
  IntPtr monitorNotifications;
  FileSystemWatcher panelSignal;
  TestGuardian guardian;
+ volatile SleepCancellation activeSleep;
+ bool activeSleepAutomatic;
+ string pendingRequestId;
  int brightnessInputVersion;
  bool sleepFailedThisSaver, resumedDuringSaver, waitingForExpectedTopology;
  TextBlock connection,percent,message,proofText,saverText; Slider slider;CheckBox nap,startup,light; TextBox delay;Button test,sleep,wake;StackPanel settings;
@@ -182,16 +198,14 @@ sealed class Panel:Window {
   Icon=AppIcon.Window;
   Width=windowWidth=ReadWindowSize("width",410,MinWidth);
   Height=windowHeight=ReadWindowSize("height",620,MinHeight);
-  savedConnection=(string)config.Attribute("napProofV1")??"";
+  proofs=ProofProfiles.Load(config,out incompatibleProof,out migrateProofs);
   savedStopReason=(string)config.Attribute("napStopReason")??"";
-  incompatibleProof=savedConnection.Length>0&&!NapPolicy.CompatibleProof(config);
   if(incompatibleProof){
-   savedConnection="";
    savedStopReason=UiLanguage.Text("保存済みの安全確認は、この版の安全確認方式と互換性がありません。安全確認テストが必要です。");
-   Store.Log(UiLanguage.Text("安全確認方式の不一致: 記録された方式=")+(string)config.Attribute("napProofPolicy"));
+   Store.Log(UiLanguage.Text("安全確認方式の不一致: 記録された方式=")+UiLanguage.Text("???"));
   }
-  try{if(!preview){string pending=Store.ReadPending(Store.PendingPath);sleeping=pending!=null;sleepIdentity=pending??"";}}
-  catch(Exception e){sleeping=true;recoveryNotice=UiLanguage.Text("未復帰記録を読み取れません: ")+e.Message;Store.Log(recoveryNotice);}
+  try{if(!preview){string pending=Store.ReadPending(Store.PendingPath,out pendingRequestId);sleeping=pending!=null;sleepIdentity=pending??"";}}
+  catch(Exception e){sleeping=true;recoveryNotice=UiLanguage.Text("未復帰記録を読み取れません: ")+e.Message;Store.Log(UiLanguage.Text("未復帰記録を読み取れません: ")+Store.FormatException(e));}
   startupPending=sleeping;
   var scroll=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};var root=new StackPanel{Margin=new Thickness(20)};scroll.Content=root;Content=scroll;
   root.Children.Add(new TextBlock{Text="AlienNap",FontSize=26,FontWeight=FontWeights.SemiBold});
@@ -223,6 +237,7 @@ sealed class Panel:Window {
   ShowPendingControl();
   test=Button(root,UiLanguage.Text("安全確認テスト（約15秒）"),async()=>await Verify());
   test.IsEnabled=!sleeping;
+  Button(root,UiLanguage.Text("安全確認済みの構成"),()=>{ShowProofProfiles();return Task.CompletedTask;});
   message=Text(root,UiLanguage.Text("読み取り専用で接続状態を取得します。"));message.Margin=new Thickness(0,12,0,12);
   Button(root,UiLanguage.Text("履歴を表示"),()=>{ShowHistory();return Task.FromResult(0);});
   Button(root,UiLanguage.Text("設定 / 接続一覧"),()=>{settings.Visibility=settings.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;return Task.FromResult(0);});
@@ -322,7 +337,7 @@ sealed class Panel:Window {
    if(saveSize.IsEnabled){saveSize.Stop();Save();}
    if(monitorNotifications!=IntPtr.Zero)Native.UnregisterDeviceNotification(monitorNotifications);
    if(panelSignal!=null)panelSignal.Dispose();
-   if(guardian!=null)guardian.Dispose();
+   if(guardian!=null&&activeSleep==null&&!guardian.WaitingForExit){guardian.Dispose();guardian=null;}
    if(controlPipe!=null)controlPipe.Dispose();
    if(manualSaver!=null)manualSaver.Dispose();
    if(displayPowerNotification!=IntPtr.Zero)DisplayPowerEvents.UnregisterPowerSettingNotification(displayPowerNotification);
@@ -340,12 +355,14 @@ sealed class Panel:Window {
   Closing+=(s,e)=>{if(!quitting){e.Cancel=true;Hide();}};
   Loaded+=async(s,e)=>{
    if(launchedHidden)Hide();
+   if(!LocalBoundary.CanSwitchOff&&!sleeping)PauseNap(UiLanguage.Text("Windowsがロック中またはセッション離脱中のため消灯を保留しています。"));
    if(health.Phase==null)health.Begin("起動");
    if(settingsLoadError!=null){
-    Store.Log(UiLanguage.Text("設定の読み取り失敗: ")+settingsLoadError);
+    Store.Log(UiLanguage.Text("設定の読み取り失敗: ")+Store.FormatException(settingsLoadError));
     Notify(AlertKind.Settings,UiLanguage.Text("設定を読み込めません"),UiLanguage.Text("設定をバックアップから復元し、AlienNapを起動し直してください。"));
    }
-   if(incompatibleProof||desiredNap&&savedConnection.Length==0&&savedStopReason.Length>0)
+   if(migrateProofs&&!sleeping)Save();
+   if(incompatibleProof||desiredNap&&proofs.Count==0&&savedStopReason.Length>0)
     Notify(AlertKind.Proof,UiLanguage.Text("安全確認テストが必要です"),savedStopReason);
    if(sleeping){
     bool valid=Worker.ValidIdentity(sleepIdentity);
@@ -364,9 +381,9 @@ sealed class Panel:Window {
    timer.Start();
    manualSaver=new ManualSaver(Dispatcher,Store.Log);
    try{
-    controlPipe=new ControlPipe(ControlPipe.Name,(command,id,deadline)=>Dispatcher.InvokeAsync(()=>RunControl(command,id,deadline)).Task.Unwrap(),Store.Log);
+    controlPipe=new ControlPipe(ControlPipe.Name,(command,id,deadline,cancel)=>Dispatcher.InvokeAsync(()=>RunControl(command,id,deadline,cancel)).Task.Unwrap(),Store.Log);
     ListenForControl();
-   }catch(Exception error){Store.Log(UiLanguage.Text("CLIを初期化できません: ")+error.Message);}
+   }catch(Exception error){Store.Log(UiLanguage.Text("CLIを初期化できません: ")+Store.FormatException(error));}
   };
   Application.Current.SessionEnding+=OnSessionEnding;
   SystemEvents.PowerModeChanged+=PowerChanged;SystemEvents.DisplaySettingsChanged+=DisplayChanged;SystemEvents.SessionSwitch+=SessionChanged;
@@ -382,20 +399,20 @@ sealed class Panel:Window {
    ShowSignaledPanel();
   }catch(Exception e){
    if(panelSignal!=null){panelSignal.Dispose();panelSignal=null;}
-   Store.Log(UiLanguage.Text("パネル表示通知: ")+e.Message);
+   Store.Log(UiLanguage.Text("パネル表示通知: ")+Store.FormatException(e));
   }
  }
  void ShowSignaledPanel(){
   if(quitting||quitRequested||sessionEnding)return;
   var path=Path.Combine(Store.Dir,"show-panel");
   if(!File.Exists(path))return;
-  try{File.Delete(path);}catch(IOException e){Store.Log(UiLanguage.Text("パネル表示通知: ")+e.Message);}
-  catch(UnauthorizedAccessException e){Store.Log(UiLanguage.Text("パネル表示通知: ")+e.Message);}
+  try{File.Delete(path);}catch(IOException e){Store.Log(UiLanguage.Text("パネル表示通知: ")+Store.FormatException(e));}
+  catch(UnauthorizedAccessException e){Store.Log(UiLanguage.Text("パネル表示通知: ")+Store.FormatException(e));}
   ShowPanel();
  }
  int round=2;[System.Runtime.InteropServices.DllImport("dwmapi.dll")]static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int val,int size);
  IntPtr Hook(IntPtr h,int msg,IntPtr w,IntPtr l,ref bool handled){
-  if(msg==0x219&&Native.IsMonitorNotification(w.ToInt32(),l))Dispatcher.BeginInvoke(new Action(DisplayTopologyChanged));
+   if(msg==0x219&&Native.IsMonitorNotification(w.ToInt32(),l))ReceiveDisplayChange();
   if(msg==0x218){
    int code=w.ToInt32();
    if(code==0x8013&&DisplayPowerEvents.IsDisplayOn(l)){
@@ -413,13 +430,20 @@ sealed class Panel:Window {
   }
   return IntPtr.Zero;
  }
+ void CancelPendingSleep(bool automaticOnly=false){
+  var pending=activeSleep;
+  if(pending==null)return;
+  if(automaticOnly&&!activeSleepAutomatic)return;
+  pending.Cancel();
+ }
  void OnSessionEnding(object s,SessionEndingCancelEventArgs e){
   if(e.Cancel||sessionEnding)return;
   sessionEnding=true;
+  CancelPendingSleep();
   postWakeBrightness.Clear();
   sessionVersion++;
   Client.SetSessionEnding(true);
-  if((sleeping||testing)&&!cleanup.Waiting)Client.WakeBeforeSessionEnd(sleepIdentity,2500);
+  if((sleeping||testing)&&!cleanup.Waiting)Client.WakeBeforeSessionEnd(sleepIdentity,2500,pendingRequestId);
  }
  void PowerChanged(object s,PowerModeChangedEventArgs e){
   if(e.Mode==PowerModes.Suspend||e.Mode==PowerModes.Resume)
@@ -430,12 +454,14 @@ sealed class Panel:Window {
   bool wasSuspended=suspended;
   var now=recoveryClock.Elapsed;
   bool accepted=suspend?powerSignals.Suspend():powerSignals.Resume(now);
+  if(accepted&&suspend)CancelPendingSleep();
   Store.Log("電源イベント: "+source+" · "+(accepted?UiLanguage.Text("受理"):UiLanguage.Text("重複"))+UiLanguage.Text(" · 保留記録=")+sleeping+UiLanguage.Text(" 通信中=")+busy+UiLanguage.Text(" タイマー=")+timer.IsEnabled);
   if(!accepted)return;
   suspended=suspend;
   postWakeBrightness.Clear();
   if(suspend){
    topologyVersion++;
+   ShowObservedConfiguration(null);
    PauseNap(UiLanguage.Text("PCの復帰後に接続を確認します。"));
    return;
   }
@@ -445,23 +471,54 @@ sealed class Panel:Window {
   if(sleeping&&(wasSuspended||!inferred)){resumedDuringSaver=true;resumeWakePending=true;}
   ScheduleRefresh();
  }
- void DisplayChanged(object s,EventArgs e){Dispatcher.BeginInvoke(new Action(DisplayTopologyChanged));}
+  void DisplayChanged(object s,EventArgs e){ReceiveDisplayChange();}
+  void ReceiveDisplayChange(){
+   displayChanges.Receive(()=>CancelPendingSleep(),()=>Dispatcher.BeginInvoke(new Action(DisplayTopologyChanged)));
+  }
  void DisplayTopologyChanged(){
-  if(sleeping&&recovery.Exhausted)QueueWake(true);
-  ScheduleRefresh();
+   try{
+    if(sleeping&&recovery.Exhausted)QueueWake(true);
+    ScheduleRefresh();
+   }finally{displayChanges.Processed();}
  }
  void SessionChanged(object s,SessionSwitchEventArgs e){
-  if(e.Reason==SessionSwitchReason.SessionUnlock)Dispatcher.BeginInvoke(new Action(()=>{
-   if(suspended)HandlePowerSignal(false,UiLanguage.Text("SessionUnlock (復帰補完)"));
-   else ScheduleRefresh();
-  }));
+  var reason=e.Reason;
+  if(reason==SessionSwitchReason.SessionLock||reason==SessionSwitchReason.ConsoleDisconnect)CancelPendingSleep();
+  if(reason==SessionSwitchReason.SessionLock||reason==SessionSwitchReason.SessionUnlock||
+     reason==SessionSwitchReason.ConsoleDisconnect||reason==SessionSwitchReason.ConsoleConnect){
+   Dispatcher.BeginInvoke(new Action(()=>HandleSessionSwitch(reason)));
+  }
+ }
+ void HandleSessionSwitch(SessionSwitchReason reason){
+  if(quitting||sessionEnding)return;
+  bool changed=sessionState.OnSwitch(reason);
+  if(!changed)return;
+  if(reason==SessionSwitchReason.SessionLock||reason==SessionSwitchReason.ConsoleDisconnect){
+   CancelPendingSleep();
+   Store.Log("セッションイベント: "+reason);
+   topologyVersion++;
+   ShowObservedConfiguration(null);
+   if(!sleeping&&!testing)PauseNap(UiLanguage.Text("Windowsがロック中またはセッション離脱中のため消灯を保留しています。"));
+   return;
+  }
+  Store.Log("セッションイベント: "+reason);
+  if(sessionState.SleepBlocked)return;
+  if(suspended){
+   HandlePowerSignal(false,UiLanguage.Text(reason==SessionSwitchReason.ConsoleConnect?"ConsoleConnect (復帰補完)":"SessionUnlock (復帰補完)"));
+   return;
+  }
+  if(sleeping&&(owned||recovery.Exhausted||startupPending))QueueWake(true);
+  ScheduleRefresh();
  }
  void ScheduleRefresh(){
   topologyVersion++;
+  var now=recoveryClock.Elapsed;
+  topologySettlesAt=now+DetectionRetry.NotificationDelay;
+  ShowObservedConfiguration(null);
+  detection.ScheduleNotification(now);
   if(sleeping||testing||sessionEnding)return;
   if(health.Phase==null)health.Begin("接続再確認");
   PauseNap(UiLanguage.Text("モニターの接続を再確認中です。"));
-  detection.ScheduleNotification(recoveryClock.Elapsed);
  }
  void Theme(){bool white=light!=null&&light.IsChecked==true;Background=new SolidColorBrush(white?Color.FromRgb(246,247,250):Color.FromRgb(28,30,36));Foreground=white?Brushes.Black:Brushes.White;Resources[SystemColors.ControlTextBrushKey]=Foreground;Resources[SystemColors.WindowTextBrushKey]=Foreground;Resources[SystemColors.WindowBrushKey]=Background;
   var bs=new Style(typeof(Button));bs.Setters.Add(new Setter(Control.BackgroundProperty,new SolidColorBrush(white?Color.FromRgb(225,229,238):Color.FromRgb(55,60,72))));bs.Setters.Add(new Setter(Control.ForegroundProperty,Foreground));bs.Setters.Add(new Setter(Control.BorderThicknessProperty,new Thickness(0)));bs.Setters.Add(new Setter(Control.PaddingProperty,new Thickness(12,8,12,8)));bs.Setters.Add(new Setter(FrameworkElement.MarginProperty,new Thickness(0,4,5,4)));
@@ -482,15 +539,14 @@ sealed class Panel:Window {
   return value;
  }
  static bool TryPreset(string text,out int value){return int.TryParse(text,out value)&&value>=0&&value<=100;}
- void WriteSettings(int[] values){
+ void WriteSettings(int[] values,ProofProfiles changedProofs=null){
   if(settingsLoadError!=null)throw new IOException(UiLanguage.Text("読み込めなかった settings.xml を保持しています。設定を復元して起動し直してください。"));
   int d;
   if(!int.TryParse(delay.Text,out d)||d<0||d>86400)d=0;
   var updated=new XElement(config);
   updated.SetAttributeValue("delay",d);
   updated.SetAttributeValue("nap",desiredNap);
-  updated.SetAttributeValue("napProofV1",savedConnection.Length==0?null:savedConnection);
-  updated.SetAttributeValue("napProofPolicy",savedConnection.Length==0?null:NapPolicy.ProofPolicy);
+  if(!incompatibleProof||proofSavePending||changedProofs!=null)(changedProofs??proofs).Write(updated);
   updated.SetAttributeValue("notifications",notificationsEnabled);
   updated.SetAttributeValue("language",languageSelection);
   updated.SetAttributeValue("napStopReason",savedStopReason.Length==0?null:savedStopReason);
@@ -498,38 +554,41 @@ sealed class Panel:Window {
   updated.SetAttributeValue("width",windowWidth);
   updated.SetAttributeValue("height",windowHeight);
   for(int i=0;i<values.Length;i++)updated.SetAttributeValue("preset"+(i+1),values[i]);
-  Store.Save(updated,proofSavePending);
+  Store.Save(updated,proofSavePending||migrateProofs||changedProofs!=null);
   config=updated;
+  if(changedProofs!=null)proofs=changedProofs;
+  migrateProofs=false;
   proofSavePending=false;
+  UpdateProofProfiles();
   alerts.End(AlertKind.Settings);
  }
  void Save(){try{WriteSettings(presetValues);}catch(Exception e){SettingsError(e);}}
- void Error(Exception e){message.Text=e.Message;Store.Log(e.ToString());}
+ void Error(Exception e){message.Text=e.Message;Store.Log(Store.FormatException(e));}
  void SettingsError(Exception e){
   Error(e);
   Notify(AlertKind.Settings,UiLanguage.Text("設定を保存できません"),UiLanguage.Text("settings.xml と保存先を確認し、設定を再度保存してください。"));
  }
  public void ReportUnexpected(Exception e){
-  Store.Log(UiLanguage.Text("アプリ処理エラー: ")+e);
+  Store.Log(UiLanguage.Text("アプリ処理エラー: ")+Store.FormatException(e));
   if(message!=null)message.Text=e.Message;
   Notify(AlertKind.Startup,UiLanguage.Text("AlienNapの処理に失敗しました"),UiLanguage.Text("AlienNapを開いて状態を確認してください。繰り返す場合は app.log を確認してください。"));
  }
  void Notify(AlertKind kind,string title,string action){
   if(tray==null||quitting||sessionEnding||!alerts.Begin(kind,notificationsEnabled))return;
   try{tray.ShowBalloonTip(10000,"AlienNap · "+title,action,Forms.ToolTipIcon.None);}
-  catch(Exception e){Store.Log(UiLanguage.Text("Windows通知を表示できません: ")+e.Message);}
+  catch(Exception e){Store.Log(UiLanguage.Text("Windows通知を表示できません: ")+Store.FormatException(e));}
  }
  void RecoveryNotice(string text){
   if(!notificationsEnabled||quitting||sessionEnding)return;
   try{tray.ShowBalloonTip(6000,UiLanguage.Text("AlienNap · 復旧しました"),text,Forms.ToolTipIcon.None);}
-  catch(Exception e){Store.Log(UiLanguage.Text("Windows復旧通知を表示できません: ")+e.Message);}
+  catch(Exception e){Store.Log(UiLanguage.Text("Windows復旧通知を表示できません: ")+Store.FormatException(e));}
  }
- void ProbeFailed(AlertKind kind,string reason,string action,int observations=1){
+ void ProbeFailed(AlertKind kind,string reason,string action,int observations=1,string logReason=null){
   if(health.Phase==null)health.Begin("接続再確認");
   int count=health.Failed(observations);
   PauseNap(reason,true);
   if((health.Phase=="起動"||health.ResumePending)&&(count==1||count==MonitorHealth.AlertAfter))
-   Store.Log(health.Phase+UiLanguage.Text("の状態確認 ")+count+UiLanguage.Text("回目: ")+reason);
+   Store.Log(health.Phase+UiLanguage.Text("の状態確認 ")+count+UiLanguage.Text("回目: ")+(logReason??reason));
   if(count<MonitorHealth.AlertAfter)return;
   string summary=health.ResumePending?UiLanguage.Text("PC復帰後に再認識できません"):
    kind==AlertKind.Connection?UiLanguage.Text("対象モニターの接続を確認できません"):kind==AlertKind.PowerNap?UiLanguage.Text("PowerNapを一時停止しました"):UiLanguage.Text("DDC/CI通信が続けて失敗しました");
@@ -543,7 +602,7 @@ sealed class Panel:Window {
  }
  void DetectionError(Exception e){
   message.Text=e.Message;
-  if(detection.ShouldLog(e.Message))Store.Log(e.ToString());
+  if(detection.ShouldLog(e.Message))Store.Log(Store.FormatException(e));
  }
  static string MaskSerial(string value){return string.IsNullOrEmpty(value)?"":value.Length<=2?"**":"***"+value.Substring(value.Length-2);}
  void ShowPanel(){Show();if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;Activate();}
@@ -558,9 +617,40 @@ sealed class Panel:Window {
   if(historyWindow.WindowState==WindowState.Minimized)historyWindow.WindowState=WindowState.Normal;
   historyWindow.Activate();
  }
+ void ShowProofProfiles(){
+  if(profilesWindow==null){
+    profilesWindow=new ProofProfilesWindow(this,ChangeProofProfiles){Owner=this};
+   profilesWindow.Closed+=(s,e)=>profilesWindow=null;
+   UpdateProofProfiles();
+   profilesWindow.Show();
+  }
+  if(profilesWindow.WindowState==WindowState.Minimized)profilesWindow.WindowState=WindowState.Normal;
+  profilesWindow.Activate();
+ }
+ void ShowObservedConfiguration(ProofConfiguration current){
+  observedConfiguration=current;
+  UpdateProofProfiles();
+ }
+ void UpdateProofProfiles(){
+   if(profilesWindow!=null)ProofProfilesWindow.UpdateSafely(()=>profilesWindow.Update(proofs.Entries,observedConfiguration),
+    error=>Store.Log("profile UI update: "+Store.FormatException(error)));
+ }
+ async Task<bool> ChangeProofProfiles(ProofProfile selected,string name,bool clearAll){
+  if(busy||testing||sleeping||cleanup.Waiting||recovery.Pending||confirmingReset||quitRequested||quitting||sessionEnding||proofSavePending)
+   return false;
+  var changed=clearAll?new ProofProfiles():proofs.Copy();
+  if(!clearAll&&!(name==null?changed.Remove(selected):changed.Rename(selected,name)))return false;
+  try{WriteSettings(presetValues,changed);}
+  catch(Exception e){SettingsError(e);return false;}
+  if(name==null){
+   PauseNap(UiLanguage.Text("モニターの接続を再確認中です。"));
+   await Refresh();
+  }
+  return true;
+ }
  bool CanRetryDetection(){
-  return !sleeping&&!cleanup.Waiting&&(health.CanRetry||
-   desiredNap&&savedConnection.Length>0&&!proofSavePending&&!pendingWriteBlocked);
+  return !sleeping&&!cleanup.Waiting&&!sessionState.SleepBlocked&&(health.CanRetry||
+    desiredNap&&proofs.Count>0&&!proofSavePending&&!pendingWriteBlocked);
  }
  void PauseNap(string reason,bool retry=false){
   verified=false;
@@ -569,7 +659,6 @@ sealed class Panel:Window {
   if(retry)detection.ScheduleRetry(recoveryClock.Elapsed,CanRetryDetection());
  }
  void RevokeProof(string reason,bool notify=true){
-  savedConnection="";
   savedStopReason=reason;
   PauseNap(reason);
   proofSavePending=true;
@@ -578,9 +667,11 @@ sealed class Panel:Window {
    Notify(AlertKind.Proof,UiLanguage.Text("安全確認テストが必要です"),reason);
   }
  }
- void BeginRecord(){
+ void BeginRecord(string requestId){
   try{
-   Store.Pending(identity);
+   Store.Pending(identity,requestId);
+   ShowObservedConfiguration(null);
+   pendingRequestId=requestId;
    pendingWriteBlocked=false;
    alerts.End(AlertKind.Record);
    sleepIdentity=identity;
@@ -591,6 +682,7 @@ sealed class Panel:Window {
   }
  }
  void FinishRecord(bool powerConfirmed){
+  if(powerConfirmed)DisarmWatchGuardian();
   recovery.Clear();
   owned=false;
   startupPending=false;
@@ -599,16 +691,18 @@ sealed class Panel:Window {
   RetryCleanup();
  }
  void RetryCleanup(){
-  var error=cleanup.Finish(()=>{if(proofSavePending)WriteSettings(presetValues);},Store.ClearPending);
+   var error=cleanup.Finish(()=>{if(proofSavePending)WriteSettings(presetValues);},()=>Store.ClearPending(sleepIdentity,pendingRequestId),
+    ()=>{if(migrateProofs)WriteSettings(presetValues);},SettingsError);
   if(error!=null){
    recoveryNotice=(sleeping?UiLanguage.Text("未復帰記録の解除を完了できません。"):UiLanguage.Text("電源On確認済み · 未復帰記録の後処理が必要です。"));
    PauseNap(recoveryNotice);
    message.Text=error.Message;
-   Store.Log(UiLanguage.Text("未復帰記録の後処理: ")+error);
+   Store.Log(UiLanguage.Text("未復帰記録の後処理: ")+Store.FormatException(error));
    Notify(AlertKind.Record,UiLanguage.Text("未復帰記録の後処理が必要です"),UiLanguage.Text("保存先または設定ファイルを確認して、「未復帰記録の後処理を再試行」を選んでください。"));
   }else{
    if(sleeping)Store.Log("利用者が未復帰記録と安全確認を解除");
-   sleeping=false;sleepIdentity="";recoveryNotice="";
+   DisarmWatchGuardian();
+   sleeping=false;sleepIdentity="";pendingRequestId=null;recoveryNotice="";
    alerts.End(AlertKind.Record);
   }
   ShowPendingControl();
@@ -616,17 +710,36 @@ sealed class Panel:Window {
  }
  void CheckProof(XElement status,bool brightnessReady=true){
   if(sleeping||cleanup.Waiting){PauseNap(recoveryNotice);return;}
+  if(sessionState.SleepBlocked||!LocalBoundary.CanSwitchOff){
+   ShowObservedConfiguration(null);
+   PauseNap(UiLanguage.Text("Windowsがロック中またはセッション離脱中のため消灯を保留しています。"));
+   return;
+  }
+   if(displayChanges.Pending||recoveryClock.Elapsed<topologySettlesAt){
+   PauseNap(UiLanguage.Text("モニターの接続を再確認中です。"));
+   detection.ScheduleNotification(recoveryClock.Elapsed);
+   return;
+  }
+  var current=ProofConfiguration.Read(status);
+  ShowObservedConfiguration(current);
+  if(current==null){
+   waitingForExpectedTopology=true;
+   ProbeFailed(AlertKind.Connection,UiLanguage.Text("表示構成を確認できません。"),
+    UiLanguage.Text("モニターの電源とDisplayPort接続を確認し、「再検出 / 現在値を更新」を選んでください。"));
+   return;
+  }
   bool powerOn=PowerOn(status);
-  waitingForExpectedTopology=savedConnection.Length>0&&!NapPolicy.MatchesProof(savedConnection,status);
+  var match=proofs.Match(current);
+  waitingForExpectedTopology=proofs.Count>0&&match==null;
   if(waitingForExpectedTopology){
-   if(proofTargetChange.Observe(identity,NapPolicy.ContainsTarget(savedConnection,identity),powerOn)){
+   if(proofTargetChange.Observe(identity,KnownProofTarget(identity),powerOn)){
     string reason=UiLanguage.Text("AW3426DWの識別情報が安全確認時と異なります。現在の機器で使用するには安全確認テストが必要です。元の接続に戻せば保存済みの結果を再利用できます。");
     health.Failed();
     PauseNap(reason,true);
     Notify(AlertKind.Proof,UiLanguage.Text("この接続では安全確認テストが必要です"),reason);
     return;
    }
-   ProbeFailed(AlertKind.PowerNap,UiLanguage.Text("モニターまたは接続構成が安全確認時と異なります。元の構成に戻すと自動で再確認します。"),
+   ProbeFailed(AlertKind.PowerNap,UiLanguage.Text("この表示構成の安全確認テストが必要です。"),
     UiLanguage.Text("元の接続構成に戻してください。新しい構成を使用する場合は安全確認テストを実行してください。"));
    return;
   }
@@ -645,16 +758,19 @@ sealed class Panel:Window {
   if(settingsLoadError!=null||proofSavePending){PauseNap(UiLanguage.Text("設定を保存できていません。"));return;}
   // A later Off must still create its own durable record before sending any command.
   pendingWriteBlocked=false;
-  if(savedConnection.Length==0){
+  if(match==null){
    PauseNap(savedStopReason.Length==0?UiLanguage.Text("安全確認テストが必要です。"):savedStopReason);
    if(desiredNap)Notify(AlertKind.Proof,UiLanguage.Text("安全確認テストが必要です"),savedStopReason.Length==0?UiLanguage.Text("画面の「安全確認テスト」を実行してください。"):savedStopReason);
    return;
   }
   alerts.End(AlertKind.Proof);
-  proofTopology=Client.Topology(status);
+  proofTopology=match.Fingerprint;
   verified=true;
   sleep.IsEnabled=true;
   proofText.Text=sleepFailedThisSaver?UiLanguage.Text("一時停止 · 消灯に失敗しました。次回のスクリーンセーバー起動時に再試行します。"):UiLanguage.Text("安全確認済み · 保存したテスト結果を使用中");
+ }
+ bool KnownProofTarget(string target){
+  return proofs.Entries.Any(p=>p.Target==target||p.IsLegacy&&NapPolicy.ContainsTarget(p.LegacyConnections,target));
  }
  void ShowConnection(XElement target){
   targetDisplay=(string)target.Attribute("gdi");
@@ -708,7 +824,7 @@ sealed class Panel:Window {
    }
    if(recovery.Pending)return ControlResult.Pending;
    // A known topology mismatch can be tracked with enumeration alone.
-   if(snapshot.Element("power")==null&&background&&identity==previousIdentity&&CanRetryDetection()&&NapPolicy.ContainsTarget(savedConnection,identity)&&!NapPolicy.MatchesProof(savedConnection,snapshot)){
+   if(snapshot.Element("power")==null&&background&&identity==previousIdentity&&CanRetryDetection()&&KnownProofTarget(identity)&&proofs.Match(ProofConfiguration.Read(snapshot))==null){
     if(version==topologyVersion&&!suspended)CheckProof(snapshot);
     return ControlResult.Rejected;
    }
@@ -733,6 +849,7 @@ sealed class Panel:Window {
    bool known=power!=null&&(bool?)power.Attribute("ok")==true;
    return known&&(!PowerOn(status)||ok)?ControlResult.Completed:ControlResult.Failed;
   }catch(Exception ex){
+   ShowObservedConfiguration(null);
    connection.Text=UiLanguage.Text("接続またはDDC通信を確認してください");
    test.IsEnabled=false;
    proofTargetChange.Reset();
@@ -740,7 +857,7 @@ sealed class Panel:Window {
     var ddc=ex as DdcException;
     bool connectionFailure=ddc!=null&&(ddc.Failure==DdcFailure.IdentityMismatch||ddc.Failure==DdcFailure.TargetUnavailable);
     ProbeFailed(connectionFailure?AlertKind.Connection:AlertKind.Communication,ex.Message,
-     UiLanguage.Text("AW3426DWの電源とDisplayPort接続を確認し、「再検出 / 現在値を更新」を選んでください。"));
+     UiLanguage.Text("AW3426DWの電源とDisplayPort接続を確認し、「再検出 / 現在値を更新」を選んでください。"),logReason:Store.FormatException(ex));
    }
    if(background)DetectionError(ex);else Error(ex);
    return ControlResult.Failed;
@@ -765,37 +882,64 @@ sealed class Panel:Window {
   }catch(Exception e){Error(e);return ControlResult.Failed;}
   finally{busy=false;}
  }
- async Task Verify(){if(busy||testing||sleeping||cleanup.Waiting||recovery.Pending||sessionEnding||quitRequested||identity.Length==0||GuardianOutstanding())return;
+ async Task Verify(){
+  await WaitForDisarmedGuardian(1500);
+   if(busy||testing||sleeping||cleanup.Waiting||recovery.Pending||sessionEnding||quitRequested||sessionState.SleepBlocked||!LocalBoundary.CanSwitchOff||identity.Length==0||displayChanges.Pending||recoveryClock.Elapsed<topologySettlesAt||GuardianOutstanding())return;
   if(MessageBox.Show(UiLanguage.Text("AW3426DWだけにD6=04を送り、約10秒後に独立した復帰監視からD6=01を送信します。04はこのモニターが申告するOff値で、スタンバイ02は未対応です。\n\n消灯・復帰を確認し、ディスプレイの配置を目視確認してください。ピクセルリフレッシュ実行中はテストしないでください。\n\n復帰しない場合: モニターの電源ボタンを操作し、必要に応じDPを挿し直してください。最後の手段でACを入れ直してください。\n\nテストを開始しますか？"),UiLanguage.Text("手動電源テスト"),MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
-  if(busy||testing||sleeping||cleanup.Waiting||recovery.Pending||sessionEnding||quitRequested||suspended)return;
+   if(busy||testing||sleeping||cleanup.Waiting||recovery.Pending||sessionEnding||quitRequested||suspended||sessionState.SleepBlocked||!LocalBoundary.CanSwitchOff||displayChanges.Pending||recoveryClock.Elapsed<topologySettlesAt||GuardianOutstanding())return;
   postWakeBrightness.Clear();
+  var cancel=new SleepCancellation();
+  activeSleep=cancel;
   testing=true;bool recorded=false,powerConfirmed=false,sleepStarted=false;int session=sessionVersion;PauseNap(UiLanguage.Text("安全確認テスト中です。"));test.IsEnabled=false;slider.IsEnabled=false;
-  try{var before=await Client.Call("status",identity);CheckTestSession(session);if(!PowerOn(before)||suspended)throw new IOException(UiLanguage.Text("電源Onを確認できません。"));string topology=Client.Topology(before);int version=topologyVersion;
-   BeginRecord();recorded=true;powerConfirmed=true;
-   guardian=TestGuardian.Start(identity);
+  try{
+   int version=topologyVersion;
+   var before=await Client.Call("status",identity);
+   CheckTestSession(session);
+    if(!PowerOn(before)||suspended||cancel.Canceled||displayChanges.Pending||version!=topologyVersion)
+    throw new IOException(UiLanguage.Text("電源Onを確認できません。"));
+   var configuration=ProofConfiguration.Read(before);
+   if(configuration==null||configuration.Target!=identity)
+    throw new IOException(UiLanguage.Text("表示構成を確認できません。"));
+   if(!proofs.CanConfirm(configuration))
+    throw new IOException(UiLanguage.Text("安全確認済みの構成が上限に達しました。保存済みの構成を削除してください。"));
+   var previousProof=proofs.ForTest(configuration);
+   BeginRecord(cancel.Token);recorded=true;powerConfirmed=true;
+   guardian=TestGuardian.Start(identity,token:cancel.Token);
    if(!await guardian.WaitUntilReady(4000))throw new IOException(UiLanguage.Text("独立復帰監視から準備完了の応答がありません。"));
    CheckTestSession(session);
-   if(suspended||version!=topologyVersion)throw new IOException(UiLanguage.Text("消灯前に表示構成またはPCの状態が変わりました。"));
+    if(cancel.Canceled||suspended||displayChanges.Pending||version!=topologyVersion||sessionState.SleepBlocked||!LocalBoundary.CanSwitchOff)
+    throw new IOException(UiLanguage.Text("消灯前に表示構成またはPCの状態が変わりました。"));
+    if(previousProof!=null&&!previousProof.RequiresConfirmation)proofs.Remove(previousProof);
    RevokeProof(UiLanguage.Text("安全確認テストが未完了です。"),false);
    try{WriteSettings(presetValues);}catch(Exception error){SettingsError(error);throw;}
    powerConfirmed=false;
    sleepStarted=true;
    message.Text=UiLanguage.Text("テスト中 · 独立復帰監視が消灯後に復帰を確認します…");
-   try{await Client.Call("sleep",identity,guardian.SleepDeadline,6000);}
+   try{await Client.Call("sleep",identity,guardian.SleepDeadline,6000,requestId:cancel.Token,proof:configuration.Fingerprint);}
+   catch(DdcException error){
+    if(error.Failure==DdcFailure.Canceled){startupPending=true;guardian.AbortBeforeSleep();}
+    throw;
+   }
    finally{guardian.SleepFinished();}
    int? guardianResult=await guardian.WaitForExit(39000);
    if(!guardianResult.HasValue)throw new IOException(UiLanguage.Text("独立復帰監視が時間内に終了しませんでした。"));
    if(guardianResult.Value!=0)throw new IOException(UiLanguage.Text("独立復帰監視で電源Onを確認できませんでした。終了コード: ")+guardianResult.Value);
-   CheckTestSession(session);
-   var after=await Client.Call("status",identity);
-   powerConfirmed=PowerOn(after);
-   CheckTestSession(session);
-   if(!powerConfirmed||Client.Topology(after)!=topology||version!=topologyVersion)throw new IOException(UiLanguage.Text("復帰状態または表示構成が一致しません。PowerNapは無効です。"));
+   var target=sleepIdentity;
+   Action checkRecoveryContext=()=>{
+    CheckTestSession(session);
+     if(cancel.Canceled||displayChanges.Pending||version!=topologyVersion||suspended||sessionState.SleepBlocked||!LocalBoundary.CanSwitchOff)
+     throw new IOException(UiLanguage.Text("復帰状態または表示構成が一致しません。PowerNapは無効です。"));
+   };
+   var after=await RecoveryPolicy.ConfirmTestWake(Client.Topology(before),checkRecoveryContext,
+    timeout=>Client.Call("status",target,timeout:timeout),()=>powerConfirmed=true,Store.Log);
+   var confirmed=ProofConfiguration.Read(after);
+   if(confirmed==null||!confirmed.Matches(configuration.Fingerprint,target))
+    throw new IOException(UiLanguage.Text("復帰状態または表示構成が一致しません。PowerNapは無効です。"));
    bool accepted=MessageBox.Show(UiLanguage.Text("AW3426DWだけが消灯し、自動で表示が戻りましたか？\n他の画面、ウィンドウ配置、表示設定も維持されましたか？\n\nいずれか不明な場合は「いいえ」を選んでください。"),UiLanguage.Text("実機での復帰確認"),MessageBoxButton.YesNo)==MessageBoxResult.Yes;
    CheckTestSession(session);
    if(accepted){
-    if(version!=topologyVersion||suspended)throw new IOException(UiLanguage.Text("確認中に表示構成またはPCの状態が変わりました。"));
-    savedConnection=NapPolicy.ConnectionKey(after);
+    checkRecoveryContext();
+    proofs.Confirm(confirmed,DateTimeOffset.UtcNow,previousProof==null?"":previousProof.Name);
     savedStopReason="";
     proofSavePending=true;
     alerts.End(AlertKind.Proof);
@@ -808,6 +952,8 @@ sealed class Panel:Window {
    else Error(e);
   }finally{
    if(guardian!=null&&!sleepStarted)guardian.AbortBeforeSleep();
+   activeSleep=null;
+   cancel.Dispose();
    testing=false;
    GuardianOutstanding();
   }
@@ -827,25 +973,59 @@ sealed class Panel:Window {
  }
  bool GuardianOutstanding(){
   if(guardian==null)return false;
-  if(!guardian.HasExited)return true;
+  if(!guardian.CanReap)return true;
   guardian.Dispose();
   guardian=null;
   return false;
  }
- static bool PowerOn(XElement status){
-  var power=status.Element("power");
-  return power!=null&&(bool?)power.Attribute("ok")==true&&(uint?)power.Attribute("current")==1;
+ bool TestGuardianOutstanding(){
+  return GuardianOutstanding()&&!guardian.WatchMode;
  }
- bool CanSleep(){return verified&&settingsLoadError==null&&!testing&&!sleeping&&!cleanup.Waiting&&!proofSavePending&&!pendingWriteBlocked&&!suspended&&!sessionEnding&&!quitRequested&&!recovery.Pending&&!wakeAfterDetection&&!GuardianOutstanding();}
- async Task<ControlResult> Sleep(bool automatic,int deadline=0){
-  if(busy||!CanSleep())return ControlResult.Rejected;
-  bool recover=false;
+ void DisarmWatchGuardian(){
+  if(guardian==null||!guardian.WatchMode)return;
+  guardian.Disarm();
+  GuardianOutstanding();
+ }
+ Task WaitForDisarmedGuardian(int timeout){
+  var current=guardian;
+  return current!=null&&current.Disarmed?current.WaitForExit(timeout):Task.CompletedTask;
+ }
+ void CheckGuardianExit(){
+  // The active sleep owns the guardian across its worker awaits.
+  if(RecoveryPolicy.ReapExitedGuardian(ref guardian,testing||activeSleep!=null,sleeping,sleepIdentity,recoveryClock.Elapsed,recovery,manualWakeHold))
+   Store.Log(UiLanguage.Text("独立復帰監視が予期せず終了しました。"));
+ }
+ static bool PowerOn(XElement status){return RecoveryPolicy.ReadPower(status)==1;}
+  bool CanSleepCore(){return verified&&!displayChanges.Pending&&recoveryClock.Elapsed>=topologySettlesAt&&settingsLoadError==null&&!testing&&!sleeping&&!cleanup.Waiting&&!proofSavePending&&!pendingWriteBlocked&&!suspended&&!sessionState.SleepBlocked&&LocalBoundary.CanSwitchOff&&!sessionEnding&&!quitRequested&&!recovery.Pending&&!wakeAfterDetection;}
+ bool CanSleep(){return CanSleepCore()&&!GuardianOutstanding();}
+ async Task<T> WatchAutoSleep<T>(Task<T> task,SleepCancellation cancel){
+  while(!task.IsCompleted){
+   if(cancel.Canceled)break;
+   bool active;
+   bool known=ReadSaver(out active);
+   if(!known||!active||!desiredNap||suspended||sessionState.SleepBlocked||sessionEnding||!LocalBoundary.IsConsole){
+    cancel.Cancel();
+    break;
+   }
+   await Task.WhenAny(task,Task.Delay(150));
+  }
+  return await task;
+ }
+ async Task<ControlResult> Sleep(bool automatic,int deadline=0,CancellationToken requestCancellation=default(CancellationToken)){
+  await WaitForDisarmedGuardian(1500);
+  if(busy||requestCancellation.IsCancellationRequested||!CanSleep())return ControlResult.Rejected;
+  bool recover=false, canceledBeforeWrite=false, canceledAfterWrite=false;
   int startingTopology=topologyVersion;
+  var sleepCancel=new SleepCancellation();
+  var registration=requestCancellation.Register(sleepCancel.Cancel);
+  activeSleep=sleepCancel;
+  activeSleepAutomatic=automatic;
   busy=true;
   try{
-   var scan=await Client.Call("scan");
-   if(!CanSleep()||startingTopology!=topologyVersion||OperationDeadline.Expired(deadline))return ControlResult.Rejected;
-   if(Client.Topology(scan)!=proofTopology){
+   var scanTask=Client.Call("scan");
+   var scan=automatic?await WatchAutoSleep(scanTask,sleepCancel):await scanTask;
+   if(sleepCancel.Canceled||!CanSleep()||startingTopology!=topologyVersion||OperationDeadline.Expired(deadline))return ControlResult.Rejected;
+   if(!Worker.MatchesSleepConfiguration(scan,identity,proofTopology)){
     ScheduleRefresh();
     return ControlResult.Rejected;
    }
@@ -854,24 +1034,77 @@ sealed class Panel:Window {
     bool known=ReadSaver(out active);
     if(!known||!active||!desiredNap||manualWakeHold.Blocks(recoveryClock.Elapsed,known,active))return ControlResult.Rejected;
    }
+   var sleepGuardian=TestGuardian.StartWatch(identity,sleepCancel.Token);
+   guardian=sleepGuardian;
+   var readyTask=sleepGuardian.WaitUntilReady(4000);
+   bool ready=automatic?await WatchAutoSleep(readyTask,sleepCancel):await readyTask;
+   if(!ready)throw new IOException(UiLanguage.Text("独立復帰監視から準備完了の応答がありません。"));
+   if(sleepCancel.Canceled||!CanSleepCore()||startingTopology!=topologyVersion||OperationDeadline.Expired(deadline)){
+    DisarmWatchGuardian();
+    return ControlResult.Rejected;
+   }
+   if(automatic){
+    bool active;
+    bool known=ReadSaver(out active);
+    if(!known||!active||!desiredNap||manualWakeHold.Blocks(recoveryClock.Elapsed,known,active)){
+     DisarmWatchGuardian();
+     return ControlResult.Rejected;
+    }
+   }
    displayReadRetry.Clear();
    FinishControlRefresh(ControlResult.Rejected);
    postWakeBrightness.Clear();
-   BeginRecord();sleeping=true;owned=automatic;recoveryNotice=automatic?UiLanguage.Text("スクリーンセーバーの終了を待っています。"):UiLanguage.Text("手動スリープ中です。");ShowPendingControl();slider.IsEnabled=false;test.IsEnabled=false;await Client.Call("sleep",identity,0,6000,deadline);message.Text=automatic?UiLanguage.Text("PowerNap · スクリーンセーバー終了時に復帰します。"):UiLanguage.Text("手動スリープ中 · 復帰ボタンで戻ります。");Store.Log("sleep "+(automatic?"automatic":"manual"));
-   if(automatic){automaticSleepFailures=0;alerts.End(AlertKind.PowerNapSleep);}
-   return ControlResult.Completed;
-  }catch(Exception e){
-   if(automatic&&(sleeping||pendingWriteBlocked))sleepFailedThisSaver=true;
-   if(pendingWriteBlocked&&health.Phase==null)health.Begin("接続再確認");
-   PauseNap(UiLanguage.Text("消灯できませんでした。")+e.Message,true);
-   if(automatic)DetectionError(e);else Error(e);
-   if(automatic&&sleeping&&!(e is SessionSleepInterruptedException)){
-    automaticSleepFailures=Math.Min(3,automaticSleepFailures+1);
-    if(automaticSleepFailures==3)Notify(AlertKind.PowerNapSleep,UiLanguage.Text("PowerNapの消灯に繰り返し失敗しました"),UiLanguage.Text("今回の自動消灯を停止しました。モニターの状態と app.log を確認してください。"));
+   BeginRecord(sleepCancel.Token);sleeping=true;owned=automatic;recoveryNotice=automatic?UiLanguage.Text("スクリーンセーバーの終了を待っています。"):UiLanguage.Text("手動スリープ中です。");ShowPendingControl();slider.IsEnabled=false;test.IsEnabled=false;
+   var sleepTask=Client.Call("sleep",identity,0,6000,deadline,sleepCancel.Token,proofTopology);
+   if(automatic)await WatchAutoSleep(sleepTask,sleepCancel);
+   else await sleepTask;
+   bool saverActive;
+   if(sleepCancel.Canceled||sleepGuardian.ProtectionLost||suspended||sessionState.SleepBlocked||sessionEnding||!LocalBoundary.CanSwitchOff||
+      (automatic&&(!ReadSaver(out saverActive)||!saverActive))){
+    Store.Log("消灯送信後に取り消し条件を検出: 復帰を優先");
+    canceledAfterWrite=true;
+   }else{
+    message.Text=automatic?UiLanguage.Text("PowerNap · スクリーンセーバー終了時に復帰します。"):UiLanguage.Text("手動スリープ中 · 復帰ボタンで戻ります。");Store.Log("sleep "+(automatic?"automatic":"manual"));
+    if(automatic){automaticSleepFailures=0;alerts.End(AlertKind.PowerNapSleep);}
+    return ControlResult.Completed;
    }
-   recover=sleeping;
-  }finally{busy=false;}
+  }catch(Exception e){
+   var ddc=e as DdcException;
+   if(ddc!=null&&ddc.Failure==DdcFailure.Canceled){
+    canceledBeforeWrite=true;
+    Store.Log("消灯要求を送信前に取り消し");
+   }else{
+    if(automatic&&(sleeping||pendingWriteBlocked))sleepFailedThisSaver=true;
+    if(pendingWriteBlocked&&health.Phase==null)health.Begin("接続再確認");
+    PauseNap(UiLanguage.Text("消灯できませんでした。")+e.Message,true);
+    if(automatic)DetectionError(e);else Error(e);
+    if(automatic&&sleeping&&!(e is SessionSleepInterruptedException)){
+     automaticSleepFailures=Math.Min(3,automaticSleepFailures+1);
+     if(automaticSleepFailures==3)Notify(AlertKind.PowerNapSleep,UiLanguage.Text("PowerNapの消灯に繰り返し失敗しました"),UiLanguage.Text("今回の自動消灯を停止しました。モニターの状態と app.log を確認してください。"));
+    }
+    recover=sleeping;
+   }
+  }finally{
+   if(!sleeping)DisarmWatchGuardian();
+   if(ReferenceEquals(activeSleep,sleepCancel)){activeSleep=null;activeSleepAutomatic=false;}
+   registration.Dispose();
+   sleepCancel.Dispose();
+   busy=false;
+   if(sleeping)CheckGuardianExit();
+  }
+  if(canceledBeforeWrite){
+   if(sleeping){
+    startupPending=true; // Read back power before clearing the record, and hold off re-sleep.
+    QueueWake(false,true);
+    await ProcessRecovery();
+   }else if(recovery.Pending){
+    await ProcessRecovery();
+   }
+   return ControlResult.Rejected;
+  }
+  if(canceledAfterWrite){manualWakeHold.Begin(recoveryClock.Elapsed);QueueWake(false,true);await ProcessRecovery();return ControlResult.Rejected;}
   if(recover){QueueWake(false);await ProcessRecovery();}
+  else if(recovery.Pending){await ProcessRecovery();}
   return ControlResult.Failed;
  }
  void ShowPendingControl(){
@@ -889,7 +1122,9 @@ sealed class Panel:Window {
   else recovery.Request(target,recoveryClock.Elapsed,settling);
  }
  async Task<ControlResult> Wake(){
-  if(quitRequested||sessionEnding||quitting||testing||confirmingReset)return ControlResult.Rejected;
+  if(quitRequested||sessionEnding||quitting||confirmingReset)return ControlResult.Rejected;
+  CancelPendingSleep();
+  if(testing)return ControlResult.Rejected;
   manualWakeHold.Begin(recoveryClock.Elapsed);
   if(cleanup.Waiting){
    if(busy)return ControlResult.Rejected;
@@ -908,7 +1143,7 @@ sealed class Panel:Window {
   return await ProcessRecovery();
  }
  async Task<ControlResult> ProcessRecovery(){
-  if(!recovery.IsDue(recoveryClock.Elapsed,busy||testing||suspended||sessionEnding||quitting||confirmingReset)||GuardianOutstanding())return ControlResult.Pending;
+  if(!recovery.IsDue(recoveryClock.Elapsed,busy||testing||suspended||sessionState.ConsoleDisconnected||!LocalBoundary.IsConsole||sessionEnding||quitting||confirmingReset)||TestGuardianOutstanding())return ControlResult.Pending;
   busy=recoveryRunning=true;
   recovery.BeginAttempt(recoveryClock.Elapsed);
   string restoredTarget=recovery.Target;
@@ -917,13 +1152,13 @@ sealed class Panel:Window {
    // For an existing record, first check whether Windows has already woken the monitor.
    // Later attempts send On first so a stalled read cannot indefinitely prevent the write.
    bool checkFirst=recovery.Failures==0&&(startupPending||!sleeping);
-   await Client.Call("recover",recovery.Target,checkFirst?1:0,6000);
+   await Client.Call("recover",recovery.Target,checkFirst?1:0,6000,requestId:sleeping?pendingRequestId:null);
    restored=true;
   }catch(Exception e){
    var error=e as DdcException;
    var failure=error==null||suspended?DdcFailure.Communication:error.Failure;
    if(recovery.Failed(recoveryClock.Elapsed,failure)&&sleeping){
-    Store.Log(UiLanguage.Text("電源On書き込みの連続失敗: 安全確認を保持してPowerNapを一時停止 · ")+e.Message);
+    Store.Log(UiLanguage.Text("電源On書き込みの連続失敗: 安全確認を保持してPowerNapを一時停止 · ")+Store.FormatException(e));
    }
    if(sleeping){
     recoveryNotice=failure==DdcFailure.IdentityMismatch?UiLanguage.Text("記録した機器と現在の機器の識別子が一致しません。"):
@@ -933,7 +1168,7 @@ sealed class Panel:Window {
     if(startupPending)connection.Text="AW3426DW · "+recoveryNotice;
    }
    message.Text=e.Message;
-   if(recovery.Failures==1||recovery.Exhausted)Store.Log(UiLanguage.Text("復帰未確認: ")+e.Message);
+   if(recovery.Failures==1||recovery.Exhausted)Store.Log(UiLanguage.Text("復帰未確認: ")+Store.FormatException(e));
    if(recovery.Exhausted){
     manualWakeRequested=false;
     FinishControlWake(ControlResult.Failed);
@@ -954,7 +1189,7 @@ sealed class Panel:Window {
  }
  async Task CompleteWake(string target,XElement observed){
   displayReadRetry.Clear();
-  if(observed!=null||manualWakeRequested)manualWakeHold.Begin(recoveryClock.Elapsed);
+  if(RecoveryPolicy.ShouldHoldAfterWake(observed!=null,manualWakeRequested,startupPending))manualWakeHold.Begin(recoveryClock.Elapsed);
   manualWakeRequested=false;
   message.Text=UiLanguage.Text("復帰を確認しました。");
   Store.Log(observed==null?"wake verified":"外部点灯を確認: 電源On");
@@ -1002,7 +1237,7 @@ sealed class Panel:Window {
    }
    return ControlResult.Failed;
   }
-  catch(Exception e){Store.Log(UiLanguage.Text("外部点灯の読み取り: ")+e.Message);return ControlResult.Failed;}
+  catch(Exception e){Store.Log(UiLanguage.Text("外部点灯の読み取り: ")+Store.FormatException(e));return ControlResult.Failed;}
   finally{busy=false;}
   if(!sleeping||sleepIdentity!=target||sessionEnding||suspended)return ControlResult.Rejected;
   if(controlId!=null)LogControlSnapshot(controlId,status);
@@ -1022,6 +1257,7 @@ sealed class Panel:Window {
  async Task<ControlResult> SetPowerNap(bool enabled){
   if(quitting||quitRequested||sessionEnding){nap.IsChecked=desiredNap;return ControlResult.Rejected;}
   bool previous=desiredNap;
+  if(!enabled)CancelPendingSleep(true);
   desiredNap=enabled;
   nap.IsChecked=enabled;
   if(previous!=enabled){
@@ -1038,10 +1274,10 @@ sealed class Panel:Window {
   if(enabled&&!verified&&!sleeping)await Refresh();
   return ControlResult.Completed;
  }
- async Task<ControlResult> RunControl(ControlCommand command,string id,int deadline){
+ async Task<ControlResult> RunControl(ControlCommand command,string id,int deadline,CancellationToken requestCancellation){
   if(OperationDeadline.Expired(deadline)||!LocalBoundary.IsConsole||quitting||quitRequested||sessionEnding||confirmingReset||suspended||testing)return ControlResult.Rejected;
   switch(command.Action){
-   case ControlAction.Sleep:return await Sleep(false,deadline);
+   case ControlAction.Sleep:return await Sleep(false,deadline,requestCancellation);
    case ControlAction.Wake:
     if(pendingControlWake!=null||!Worker.ValidIdentity(sleeping?sleepIdentity:identity))return ControlResult.Rejected;
     var wakeResult=await Wake();
@@ -1107,11 +1343,11 @@ sealed class Panel:Window {
    var error=e as DdcException;
    if(error!=null&&error.Failure==DdcFailure.IdentityMismatch){
     postWakeBrightness.Clear();
-    Store.Log(UiLanguage.Text("復帰後の輝度再取得を中止: ")+error.Message);
+    Store.Log(UiLanguage.Text("復帰後の輝度再取得を中止: ")+Store.FormatException(error));
     if(!cleanup.Waiting)message.Text=UiLanguage.Text("復帰したモニターと現在の接続が一致しません。");
     return;
    }
-   failure=e.Message;
+   failure=Store.FormatException(e);
   }finally{busy=false;}
   int attempt=postWakeBrightness.Attempts;
   bool retry=postWakeBrightness.Schedule(recoveryClock.Elapsed);
@@ -1127,8 +1363,9 @@ sealed class Panel:Window {
   if(!sleeping)return;
   confirmingReset=true;
   try{
-   if(MessageBox.Show(this,UiLanguage.Text("記録されたモニターの復帰は未確認です。必要なら物理電源ボタンで復旧してください。\n\n記録を解除すると、保存済みの安全確認も取り消されます。再度テストするまで消灯できません。解除しますか？"),
+    if(MessageBox.Show(this,UiLanguage.Text("記録されたモニターの復帰は未確認です。必要なら物理電源ボタンで復旧してください。\n\n記録を解除すると、この消灯の独立復帰監視を終了し、安全確認済みの構成をすべて削除します。再度テストするまで消灯できません。解除しますか？"),
     UiLanguage.Text("未復帰の記録を解除"),MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes||sessionEnding)return;
+   proofs=new ProofProfiles();
    RevokeProof(UiLanguage.Text("未復帰の記録を解除しました。安全確認テストが必要です。"));
    FinishControlWake(ControlResult.Rejected);
    FinishControlRefresh(ControlResult.Rejected);
@@ -1145,7 +1382,7 @@ sealed class Panel:Window {
   if(ticking||quitting||sessionEnding||quitRequested||confirmingReset)return;
   ticking=true;try{
   if(gap)HandlePowerSignal(false,UiLanguage.Text("タイマーの空白 (再確認)"),true);
-  if(!testing)GuardianOutstanding();
+   CheckGuardianExit();
   if(panelSignal==null)ShowSignaledPanel();
   bool known=false,active=false;
   if(desiredNap||owned||IsVisible||manualWakeHold.Monitoring||(manualSaver!=null&&manualSaver.LaunchPending)){
@@ -1182,12 +1419,13 @@ sealed class Panel:Window {
    return;
   }
   if(postWakeBrightness.Target!=null)await RetryPostWakeBrightness();
-  if(!active||suspended)return;if(!saverSince.HasValue)saverSince=DateTime.UtcNow;
+  if(!active||suspended||sessionState.SleepBlocked)return;if(!saverSince.HasValue)saverSince=DateTime.UtcNow;
   int seconds;if(!int.TryParse(delay.Text,out seconds)||seconds<0||seconds>86400)return;
-  if(!keepOn&&!sleepFailedThisSaver&&!resumedDuringSaver&&NapPolicy.ShouldSleep(known,active,desiredNap,verified,suspended,sleeping,testing,busy,(DateTime.UtcNow-saverSince.Value).TotalSeconds,seconds))await Sleep(true);
+  if(!keepOn&&!sleepFailedThisSaver&&!resumedDuringSaver&&NapPolicy.ShouldSleep(known,active,desiredNap,verified,suspended||sessionState.SleepBlocked,sleeping,testing,busy,(DateTime.UtcNow-saverSince.Value).TotalSeconds,seconds))await Sleep(true);
  }catch(Exception e){Error(e);}finally{ticking=false;}}
  async Task Quit(){
   if(quitRequested||quitting||sessionEnding||confirmingReset)return;
+  CancelPendingSleep();
   postWakeBrightness.Clear();
   quitRequested=true;
   try{
@@ -1208,6 +1446,8 @@ sealed class Panel:Window {
    }
    if(sessionEnding)return;
    quitting=true;
+   if(!sleeping)DisarmWatchGuardian();
+    await WaitForDisarmedGuardian(500);
    FinishControlWake(ControlResult.Rejected);
    FinishControlRefresh(ControlResult.Rejected);
    timer.Stop();debounce.Stop();
@@ -1219,7 +1459,7 @@ sealed class Panel:Window {
   }
  }
  bool ConfirmQuit(){
-  string text=sleeping?UiLanguage.Text("復帰を確認できません。モニターが消灯したままになる場合があります。記録を残して終了しますか？"):
+   string text=sleeping?UiLanguage.Text("復帰を確認できません。記録と稼働中の復帰監視を残します。画面が戻らない場合は物理電源ボタンを使うか、AlienNapを再起動してください。終了しますか？"):
    UiLanguage.Text("電源の復帰処理とは別に、記録または設定の保存処理が残っています。このまま終了しますか？");
   var dialog=new Window{Title=UiLanguage.Text("AlienNapを終了"),Icon=AppIcon.Window,Width=420,SizeToContent=SizeToContent.Height,
    ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.Manual};

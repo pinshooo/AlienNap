@@ -101,7 +101,7 @@ namespace AlienNap {
   public ManualSaver(Dispatcher dispatcher,Action<string> log){
    this.dispatcher=dispatcher;this.log=log;
    using(var process=Process.GetCurrentProcess())session=process.SessionId;
-   foreground=(h,e,window,obj,child,thread,time)=>{try{Observe(window);}catch(Exception error){log(UiLanguage.Text("スクリーンセーバーの確認: ")+error.Message);}};
+   foreground=(h,e,window,obj,child,thread,time)=>{try{Observe(window);}catch(Exception error){log(UiLanguage.Text("スクリーンセーバーの確認: ")+Store.FormatException(error));}};
    launchedWindow=(h,e,window,obj,child,thread,time)=>{
     if(obj==0&&child==0)foreground(h,e,window,obj,child,thread,time);
    };

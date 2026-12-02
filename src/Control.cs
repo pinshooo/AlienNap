@@ -57,14 +57,18 @@ namespace AlienNap {
   const string Protocol="AN1 ";
   const int HandshakeTimeout=1800;
   const int ResultTimeout=35000;
-  readonly NamedPipeServerStream pipe;
+  readonly NamedPipeServerStream pipe,wakePipe;
   readonly SecurityIdentifier owner;
   readonly int session;
-  readonly Func<ControlCommand,string,int,Task<ControlResult>> execute;
+  readonly Func<ControlCommand,string,int,CancellationToken,Task<ControlResult>> execute;
   readonly Action<string> log;
   readonly Stopwatch elapsed=Stopwatch.StartNew();
   volatile bool closing;
+  readonly object admission=new object();
+  CancellationTokenSource activeSleep;
+  bool wakeInFlight;
   long nextAccept;
+  static string WakeName(string name){return name+".wake";}
 
   [DllImport("kernel32.dll",SetLastError=true)]
   static extern bool CancelIoEx(SafePipeHandle pipe,IntPtr operation);
@@ -77,67 +81,103 @@ namespace AlienNap {
   }
   public static string Name { get { return "AlienNap.Control.1."+CurrentUser().Value+"."+CurrentSession(); } }
 
-  public ControlPipe(string name,Func<ControlCommand,string,int,Task<ControlResult>> execute,Action<string> log){
+  public ControlPipe(string name,Func<ControlCommand,string,int,Task<ControlResult>> execute,Action<string> log)
+   :this(name,(command,id,deadline,cancel)=>execute(command,id,deadline),log){}
+  public ControlPipe(string name,Func<ControlCommand,string,int,CancellationToken,Task<ControlResult>> execute,Action<string> log){
    this.execute=execute;this.log=log;
    owner=CurrentUser();session=CurrentSession();
    pipe=LocalBoundary.FirstPipe(name);
+   try{wakePipe=LocalBoundary.FirstPipe(WakeName(name));}
+   catch{pipe.Dispose();throw;}
   }
 
-  public async Task Listen(){
+  public Task Listen(){return Task.WhenAll(Listen(pipe,false),Listen(wakePipe,true));}
+  async Task Listen(NamedPipeServerStream listener,bool wakeOnly){
    while(!closing){
     try{
-     await Task.Factory.FromAsync(pipe.BeginWaitForConnection,pipe.EndWaitForConnection,null).ConfigureAwait(false);
+     await Task.Factory.FromAsync(listener.BeginWaitForConnection,listener.EndWaitForConnection,null).ConfigureAwait(false);
     }catch(Exception error){
-     if(!closing)log(UiLanguage.Text("CLI待ち受け失敗: ")+error.Message);
+     if(!closing)log(UiLanguage.Text("CLI待ち受け失敗: ")+Store.FormatException(error));
      return;
     }
-    try{await HandleClient().ConfigureAwait(false);}
+    try{await HandleClient(listener,wakeOnly).ConfigureAwait(false);}
     catch(UnauthorizedAccessException){}
     catch(IOException){}
     catch(ObjectDisposedException){return;}
-    catch(Exception error){if(!closing)log(UiLanguage.Text("CLI通信失敗: ")+error.Message);}
+    catch(Exception error){if(!closing)log(UiLanguage.Text("CLI通信失敗: ")+Store.FormatException(error));}
     if(closing)return;
-    try{pipe.Disconnect();}
+    try{listener.Disconnect();}
     catch(ObjectDisposedException){return;}
-    catch(IOException error){if(!closing)log(UiLanguage.Text("CLI切断失敗: ")+error.Message);return;}
+    catch(IOException error){if(!closing)log(UiLanguage.Text("CLI切断失敗: ")+Store.FormatException(error));return;}
    }
   }
 
-  async Task HandleClient(){
+  async Task HandleClient(NamedPipeServerStream connection,bool wakeOnly){
    uint clientSession;
-   if(!LocalBoundary.GetNamedPipeClientSessionId(pipe.SafePipeHandle,out clientSession)||clientSession!=session)return;
-   var frame=await ReadFrame(pipe,HandshakeTimeout).ConfigureAwait(false);
+   if(!LocalBoundary.GetNamedPipeClientSessionId(connection.SafePipeHandle,out clientSession)||clientSession!=session)return;
+   var frame=await ReadFrame(connection,HandshakeTimeout).ConfigureAwait(false);
    if(frame==null)return;
    SecurityIdentifier caller=null;
-   pipe.RunAsClient(()=>{using(var token=WindowsIdentity.GetCurrent(true)){if(token!=null)caller=token.User;}});
+   connection.RunAsClient(()=>{using(var token=WindowsIdentity.GetCurrent(true)){if(token!=null)caller=token.User;}});
    if(!owner.Equals(caller))return;
    string wire=Encoding.ASCII.GetString(frame);
    var command=wire.StartsWith(Protocol,StringComparison.Ordinal)?ControlCommand.Parse(wire.Substring(Protocol.Length)):null;
-   if(command==null){await Reply(ControlResult.Invalid).ConfigureAwait(false);return;}
-   if(elapsed.ElapsedMilliseconds<nextAccept){await Reply(ControlResult.Unavailable).ConfigureAwait(false);return;}
-   nextAccept=elapsed.ElapsedMilliseconds+300;
+   if(command==null||(wakeOnly&&command.Action!=ControlAction.Wake)){await Reply(connection,ControlResult.Invalid).ConfigureAwait(false);return;}
+   bool isWake=command.Action==ControlAction.Wake;
+   CancellationTokenSource cancellation=null;
+   bool accepted;
+   lock(admission){
+    bool interruptSleep=isWake&&activeSleep!=null;
+    bool conflictsWithWake=wakeInFlight&&(isWake||command.Action==ControlAction.Sleep);
+    accepted=!conflictsWithWake&&(interruptSleep||elapsed.ElapsedMilliseconds>=nextAccept);
+    if(accepted){
+     nextAccept=elapsed.ElapsedMilliseconds+300;
+     if(command.Action==ControlAction.Sleep)activeSleep=cancellation=new CancellationTokenSource();
+     if(isWake){
+      wakeInFlight=true;
+      if(interruptSleep)activeSleep.Cancel();
+     }
+    }
+   }
+   if(!accepted){await Reply(connection,ControlResult.Unavailable).ConfigureAwait(false);return;}
    string id=Guid.NewGuid().ToString("N");
    int deadline=OperationDeadline.Start();
-   await WriteFrame(pipe,new[]{(byte)ControlResult.Accepted}).ConfigureAwait(false);
-   log("CLI受付 "+id+" "+command.Wire);
-   ControlResult result;
-   try{result=await execute(command,id,deadline).ConfigureAwait(false);}
-   catch(Exception e){log(UiLanguage.Text("CLI操作エラー ")+id+": "+e.Message);result=ControlResult.Failed;}
-   log("CLI結果 "+id+" "+result+" "+command.Wire);
-   await Reply(result).ConfigureAwait(false);
+   try{
+    await WriteFrame(connection,new[]{(byte)ControlResult.Accepted}).ConfigureAwait(false);
+    log("CLI受付 "+id+" "+command.Wire);
+    ControlResult result;
+    try{result=await execute(command,id,deadline,cancellation==null?CancellationToken.None:cancellation.Token).ConfigureAwait(false);}
+    catch(Exception e){log(UiLanguage.Text("CLI操作エラー ")+id+": "+Store.FormatException(e));result=ControlResult.Failed;}
+    log("CLI結果 "+id+" "+result+" "+command.Wire);
+    await Reply(connection,result).ConfigureAwait(false);
+   }finally{
+    lock(admission){
+     if(isWake)wakeInFlight=false;
+     if(cancellation!=null){activeSleep=null;cancellation.Dispose();}
+    }
+   }
   }
-  async Task Reply(ControlResult result){
-   await WriteFrame(pipe,new[]{(byte)result}).ConfigureAwait(false);
+  static async Task Reply(NamedPipeServerStream connection,ControlResult result){
+   await WriteFrame(connection,new[]{(byte)result}).ConfigureAwait(false);
    // Give the client time to consume the response before Disconnect discards unread data.
-   await ReadFrame(pipe,HandshakeTimeout).ConfigureAwait(false);
+   await ReadFrame(connection,HandshakeTimeout).ConfigureAwait(false);
   }
 
   public static ControlResult Send(ControlCommand command,string name,int resultTimeout=ResultTimeout){
    if(command==null)return ControlResult.Invalid;
-   bool sent=false;
+   bool sent;
+   if(command.Action==ControlAction.Wake){
+    var result=SendTo(command,WakeName(name),200,resultTimeout,out sent);
+    if(sent||result!=ControlResult.Unavailable)return result;
+    // An older resident only implements the original endpoint. Never retry a sent request.
+   }
+   return SendTo(command,name,650,resultTimeout,out sent);
+  }
+  static ControlResult SendTo(ControlCommand command,string name,int connectTimeout,int resultTimeout,out bool sent){
+   sent=false;
    try{
     using(var client=LocalBoundary.ClientPipe(name)){
-     client.Connect(650);
+     client.Connect(connectTimeout);
      if(!LocalBoundary.IsTrustedServer(client))return ControlResult.Unavailable;
      sent=true;
      WriteFrame(client,Encoding.ASCII.GetBytes(Protocol+command.Wire)).GetAwaiter().GetResult();
@@ -183,9 +223,15 @@ namespace AlienNap {
     }
    }
    public async Task<byte[]> Read(){
-    var size=new byte[1];
-    if(await Part(size,0,1).ConfigureAwait(false)!=1||size[0]==0||size[0]>max)return null;
-    var frame=new byte[size[0]];
+    var size=new byte[max>byte.MaxValue?2:1];
+    if(await Part(size,0,1).ConfigureAwait(false)!=1)return null;
+    int length=size[0];
+    if(size.Length==2){
+     if(await Part(size,1,1).ConfigureAwait(false)!=1)return null;
+     length|=size[1]<<8;
+    }
+    if(length==0||length>max)return null;
+    var frame=new byte[length];
     int offset=0;
     while(offset<frame.Length){
      int count=await Part(frame,offset,frame.Length-offset).ConfigureAwait(false);
@@ -197,11 +243,14 @@ namespace AlienNap {
   }
   internal static Task WriteFrame(Stream stream,byte[] frame,int max=MaxRequest){
    if(frame.Length==0||frame.Length>max)throw new IOException("CLI packet length");
-   var bytes=new byte[frame.Length+1];
+   // Only authenticated internal requests use the larger frame. Public CLI frames stay byte-sized.
+   int header=max>byte.MaxValue?2:1;
+   var bytes=new byte[frame.Length+header];
    bytes[0]=(byte)frame.Length;
-   Buffer.BlockCopy(frame,0,bytes,1,frame.Length);
+   if(header==2)bytes[1]=(byte)(frame.Length>>8);
+   Buffer.BlockCopy(frame,0,bytes,header,frame.Length);
    return stream.WriteAsync(bytes,0,bytes.Length);
   }
-  public void Dispose(){closing=true;pipe.Dispose();}
+  public void Dispose(){closing=true;pipe.Dispose();wakePipe.Dispose();}
  }
 }

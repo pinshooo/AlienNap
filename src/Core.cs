@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -13,12 +14,110 @@ static class Store {
  public static readonly string Exe=System.Reflection.Assembly.GetExecutingAssembly().Location;
  public static readonly string Version=FileVersionInfo.GetVersionInfo(Exe).ProductVersion??UiLanguage.Text("不明");
  static readonly object sync=new object();
- static readonly System.Text.RegularExpressions.Regex deviceToken=new System.Text.RegularExpressions.Regex(@"(?i)DISPLAY\\[^\s|;]+(?:\|[a-f0-9]{64})?");
- static readonly System.Text.RegularExpressions.Regex pathToken=new System.Text.RegularExpressions.Regex(@"(?i)(?:[a-z]:\\|\\\\)[^\r\n""'<>|]+");
+ static readonly System.Collections.Generic.HashSet<string> prunedLogs=new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+ static readonly Lazy<string> residentLogMutex=new Lazy<string>(()=>DataMutex("Log",Dir));
+ internal const int MaxLogBytes=1024*1024;
+ internal const int MaxLogArchives=3;
+ internal const int MaxLogEntryChars=512;
+ static readonly UTF8Encoding Utf8NoBom=new UTF8Encoding(false);
+ static readonly System.Text.RegularExpressions.Regex controlChars=new System.Text.RegularExpressions.Regex(@"[\x00-\x1F\x7F]+");
+ static readonly System.Text.RegularExpressions.Regex deviceToken=new System.Text.RegularExpressions.Regex(@"(?i)(?:\\\\\?\\)?DISPLAY[\\#][^\s|;,""'<>]+(?:\|[a-f0-9]{64})?");
+ static readonly System.Text.RegularExpressions.Regex sidToken=new System.Text.RegularExpressions.Regex(@"(?i)\bS-1-\d+(?:-\d+)+\b");
+ static readonly System.Text.RegularExpressions.Regex emailToken=new System.Text.RegularExpressions.Regex(@"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b");
+ static readonly System.Text.RegularExpressions.Regex hashToken=new System.Text.RegularExpressions.Regex(@"(?i)\b[a-f0-9]{64}\b");
+ static readonly System.Text.RegularExpressions.Regex pathToken=new System.Text.RegularExpressions.Regex(@"(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n""'<>|]+");
  internal static string SanitizeLog(string text){
-  return pathToken.Replace(deviceToken.Replace(text,"[device]"),"[path]");
+  if(string.IsNullOrEmpty(text))return "";
+  string clean=controlChars.Replace(text," ");
+  clean=deviceToken.Replace(clean,"[device]");
+  clean=sidToken.Replace(clean,"[sid]");
+  clean=emailToken.Replace(clean,"[email]");
+  clean=pathToken.Replace(clean,"[path]");
+  clean=hashToken.Replace(clean,"[hash]").Trim();
+  if(clean.Length>MaxLogEntryChars)clean=clean.Substring(0,MaxLogEntryChars-1)+"…";
+  return clean;
  }
- public static void Log(string text){try{lock(sync){Directory.CreateDirectory(Dir);var p=Path.Combine(Dir,"app.log");if(File.Exists(p)&&new FileInfo(p).Length>1024*1024)File.Move(p,Path.Combine(Dir,"app-"+DateTime.Now.ToString("yyyyMMddHHmmssfff")+".log"));foreach(var f in Directory.GetFiles(Dir,"app-*.log").OrderByDescending(x=>x).Skip(3))File.Delete(f);File.AppendAllText(p,DateTime.Now.ToString("o")+" "+SanitizeLog(text)+Environment.NewLine,Encoding.UTF8);}}catch{}}
+ internal static string FormatException(Exception error){
+  if(error==null)return "";
+  var ddc=error as DdcException;
+  if(ddc!=null)return "DdcException: ["+ddc.Failure+"]";
+  var win32=error as System.ComponentModel.Win32Exception;
+  string name=error.GetType().Name+(win32!=null?" ("+win32.NativeErrorCode+")":"");
+  return name;
+ }
+ static string NextArchivePath(string directory){
+  string stamp=DateTime.Now.ToString("yyyyMMddHHmmssfff");
+  string candidate=Path.Combine(directory,"app-"+stamp+".log");
+  for(int i=1;File.Exists(candidate)&&i<1000;i++)candidate=Path.Combine(directory,"app-"+stamp+"-"+i+".log");
+  return candidate;
+ }
+ static byte[] BuildLogEntry(string text,int maxBytes){
+  string prefix=DateTime.Now.ToString("o")+" ";
+  string body=SanitizeLog(text);
+  string nl=Environment.NewLine;
+  byte[] bytes=Utf8NoBom.GetBytes(prefix+body+nl);
+  if(bytes.Length<=maxBytes)return bytes;
+  int budget=maxBytes-Utf8NoBom.GetByteCount(prefix+nl);
+  if(budget<=0)return new byte[0];
+  int length=Math.Min(body.Length,budget);
+  while(length>0&&Utf8NoBom.GetByteCount(body.Substring(0,length))>budget)length--;
+  return Utf8NoBom.GetBytes(prefix+body.Substring(0,length)+nl);
+ }
+ static string DataMutex(string kind,string path){
+  using(var sha=System.Security.Cryptography.SHA256.Create())
+   return "Global\\AlienNap."+kind+"."+LocalBoundary.User().Value+"."+Convert.ToBase64String(
+    sha.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant()))).Replace('/','_');
+ }
+ static void TrimLegacyLog(string path,int maxBytes){
+  byte[] tail;
+  using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+   if(stream.Length<=maxBytes)return;
+   stream.Seek(-maxBytes,SeekOrigin.End);
+   using(var reader=new BinaryReader(stream))tail=reader.ReadBytes(maxBytes);
+  }
+  int firstLine=Array.IndexOf(tail,(byte)'\n')+1;
+  if(firstLine==0)firstLine=tail.Length;
+  string temporary=path+".trim.tmp";
+  using(var stream=new FileStream(temporary,FileMode.Create,FileAccess.Write,FileShare.None))
+   stream.Write(tail,firstLine,tail.Length-firstLine);
+  File.Replace(temporary,path,null);
+ }
+ internal static void WriteLog(string directory,string text,int maxBytes=MaxLogBytes,int maxArchives=MaxLogArchives,string mutexName=null){
+  if(maxBytes<=0)return;
+  try{
+   byte[] payload=BuildLogEntry(text,maxBytes);
+   if(payload.Length==0)return;
+   lock(sync){
+    using(var mutex=new Mutex(false,mutexName??DataMutex("Log",directory))){
+     if(!LocalBoundary.Acquire(mutex,250))return;
+     try{
+      Directory.CreateDirectory(directory);
+      var p=Path.Combine(directory,"app.log");
+      long existing=File.Exists(p)?new FileInfo(p).Length:0;
+      bool rotated=existing>0&&existing+payload.Length>maxBytes;
+      if(rotated){
+       if(existing>maxBytes)TrimLegacyLog(p,maxBytes);
+       File.Move(p,NextArchivePath(directory));
+      }
+      if(rotated||!prunedLogs.Contains(directory)){
+       var archives=Directory.GetFiles(directory,"app-*.log").OrderByDescending(x=>x,StringComparer.Ordinal).ToArray();
+       int keep=Math.Min(archives.Length,Math.Max(0,maxArchives));
+       for(int i=0;i<archives.Length;i++){
+        if(i<keep)TrimLegacyLog(archives[i],maxBytes);
+        else File.Delete(archives[i]);
+       }
+       prunedLogs.Add(directory);
+      }
+      using(var stream=new FileStream(p,FileMode.Append,FileAccess.Write,FileShare.Read))
+       stream.Write(payload,0,payload.Length);
+     }finally{mutex.ReleaseMutex();}
+    }
+   }
+  }catch{}
+ }
+ public static void Log(string text){
+  try{WriteLog(Dir,text,mutexName:residentLogMutex.Value);}catch{}
+ }
  public static void Save(XElement x,bool durable){SaveSettings(Path.Combine(Dir,"settings.xml"),x,durable);}
  internal static void SaveSettings(string path,XElement settings,bool durable=false){
   Directory.CreateDirectory(Path.GetDirectoryName(path));
@@ -50,19 +149,50 @@ static class Store {
   return new XElement("settings");
  }
  public static readonly string PendingPath=Path.Combine(Dir,"wake-pending.txt");
- public static void Pending(string identity){
-  WritePending(PendingPath,identity);
+ public static void Pending(string identity,string requestId){
+  WritePending(PendingPath,identity,requestId);
  }
  internal static string ReadPending(string path){
-  try{return File.ReadAllText(path);}
+  string requestId;
+  return ReadPending(path,out requestId);
+ }
+ internal static string ReadPending(string path,out string requestId){
+  requestId=null;
+  try{
+   string record=File.ReadAllText(path);
+   int sep=record.IndexOf('\n');
+   if(sep<0)return record; // beta.1 stored only the identity.
+   string identity=record.Substring(0,sep);
+   string id=record.Substring(sep+1);
+   Guid parsed;
+   if(!Worker.ValidIdentity(identity)||!Guid.TryParseExact(id,"N",out parsed))return "";
+   requestId=id;
+   return identity;
+  }
   catch(FileNotFoundException){return null;}
   catch(DirectoryNotFoundException){return null;}
  }
- internal static void WritePending(string path,string identity){
+ internal static bool MatchesPending(string path,string identity,string requestId){
+  string currentId;
+  return ReadPending(path,out currentId)==identity&&currentId==requestId;
+ }
+ internal static void WithPendingLock(string path,Action action){
+  using(var mutex=new Mutex(false,DataMutex("Pending",path))){
+   if(!LocalBoundary.Acquire(mutex,250))throw new IOException("Pending wake record is busy.");
+   try{action();}
+   finally{mutex.ReleaseMutex();}
+  }
+ }
+ internal static void WritePending(string path,string identity,string requestId=null){
   if(!Worker.ValidIdentity(identity))throw new ArgumentException(UiLanguage.Text("消灯するモニターの識別子が無効です。"));
+  Guid parsed;
+  if(requestId!=null&&!Guid.TryParseExact(requestId,"N",out parsed))throw new ArgumentException("Invalid sleep request ID.");
+  WithPendingLock(path,()=>WritePendingFile(path,identity+(requestId==null?"":"\n"+requestId)));
+ }
+ static void WritePendingFile(string path,string record){
   Directory.CreateDirectory(Path.GetDirectoryName(path));
   string temporary=path+".tmp";
-  byte[] bytes=Encoding.UTF8.GetBytes(identity);
+  byte[] bytes=Encoding.UTF8.GetBytes(record);
   using(var stream=new FileStream(temporary,FileMode.Create,FileAccess.Write,FileShare.None)){
    stream.Write(bytes,0,bytes.Length);
    stream.Flush(true);
@@ -70,7 +200,15 @@ static class Store {
   if(File.Exists(path))File.Replace(temporary,path,null);
   else File.Move(temporary,path);
  }
- public static void ClearPending(){DeletePending(PendingPath);}
+ public static void ClearPending(string identity,string requestId){
+  WithPendingLock(PendingPath,()=>{
+   string currentId;
+   string current=ReadPending(PendingPath,out currentId);
+   if(current==null)return;
+   if(current!=identity||currentId!=requestId)throw new IOException("Pending wake record changed.");
+   DeletePending(PendingPath);
+  });
+ }
  internal static void DeletePending(string path){
   try{File.Delete(path);}
   catch(DirectoryNotFoundException){}
@@ -82,8 +220,8 @@ sealed class SessionSleepInterruptedException:IOException {
 static class Client {
  static readonly SemaphoreSlim gate=new SemaphoreSlim(1,1);
  static volatile bool sessionEnding;
-  public static async Task<XElement> Call(string command,string identity="",int value=0,int timeout=12000,int deadline=0){
-  return await SerializedCall(command,()=>Run(command,identity,value,timeout,deadline:deadline)).ConfigureAwait(false);
+ public static async Task<XElement> Call(string command,string identity="",int value=0,int timeout=12000,int deadline=0,string requestId=null,string proof=null){
+  return await SerializedCall(command,()=>Run(command,identity,value,timeout,deadline:deadline,requestId:requestId,proof:proof)).ConfigureAwait(false);
  }
  internal static async Task<XElement> SerializedCall(string command,Func<XElement> run){
   await gate.WaitAsync().ConfigureAwait(false);
@@ -95,9 +233,9 @@ static class Client {
   }finally{gate.Release();}
  }
  public static void SetSessionEnding(bool ending){sessionEnding=ending;}
- public static void WakeBeforeSessionEnd(string identity,int budget){
+ public static void WakeBeforeSessionEnd(string identity,int budget,string requestId){
   if(!Worker.ValidIdentity(identity))return;
-  WakeBeforeSessionEnd(budget,remaining=>Run("wake",identity,0,remaining,false),e=>Store.Log(UiLanguage.Text("セッション終了時の復帰: ")+e.Message));
+  WakeBeforeSessionEnd(budget,remaining=>Run("wake",identity,0,remaining,false,requestId:requestId),e=>Store.Log(UiLanguage.Text("セッション終了時の復帰: ")+Store.FormatException(e)));
  }
  internal static void WakeBeforeSessionEnd(int budget,Action<int> run,Action<Exception> report){
   var elapsed=Stopwatch.StartNew();
@@ -113,10 +251,12 @@ static class Client {
   });
   attempt.Wait(budget);
  }
- public static XElement Run(string command,string identity,int value,int timeout,bool waitAfterKill=true,int deadline=0){
+ public static XElement Run(string command,string identity,int value,int timeout,bool waitAfterKill=true,int deadline=0,string requestId=null,string proof=null){
   if(OperationDeadline.Expired(deadline))throw new IOException("Control request expired.");
+   if(command=="sleep"&&SleepCancellation.IsCanceled(requestId))throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
   var elapsed=Stopwatch.StartNew();
-  string payload=command+"\n"+identity+"\n"+value+"\n"+deadline+"\n"+UiLanguage.Selection;
+   string payload=command+"\n"+identity+"\n"+value+"\n"+deadline+"\n"+UiLanguage.Selection+"\n"+(requestId??"");
+   if(proof!=null)payload+="\n"+proof;
   using(var p=ChildRequest.Start("worker",payload,true,Math.Min(1500,Math.Max(1,timeout/2)))){
    var output=p.StandardOutput.ReadToEndAsync();var error=p.StandardError.ReadToEndAsync();
    if(!p.WaitForExit(Math.Max(0,timeout-(int)elapsed.ElapsedMilliseconds))){
@@ -127,8 +267,8 @@ static class Client {
    XElement xml;
    try{xml=XElement.Parse(raw);}
    catch(System.Xml.XmlException){
-    string detail=error.GetAwaiter().GetResult().Trim();
-    throw new DdcException(DdcFailure.Communication,UiLanguage.Text("DDCワーカーの応答が不正です。終了コード: ")+p.ExitCode+(detail.Length==0?"":" · "+detail));
+    error.GetAwaiter().GetResult();
+    throw new DdcException(DdcFailure.Communication,UiLanguage.Text("DDCワーカーの応答が不正です。終了コード: ")+p.ExitCode);
    }
    if(p.ExitCode!=0||xml.Name=="error"){
     DdcFailure failure;
@@ -142,22 +282,60 @@ static class Client {
   if(!Worker.ValidIdentity(identity))return 1;
   return TestGuardian.Run(token,8000,10000,1500,()=>{
    try{
-    Run("recover",identity,0,6000);
+    Run("recover",identity,0,6000,requestId:token);
     Store.Log("独立復帰監視: 電源Onを確認");
     return true;
-   }catch(Exception e){Store.Log(UiLanguage.Text("独立復帰監視: ")+e.Message);return false;}
+   }catch(Exception e){Store.Log(UiLanguage.Text("独立復帰監視: ")+Store.FormatException(e));return false;}
   });
  }
- public static string Topology(XElement xml){return string.Join(";",xml.Elements("monitor").Select(m=>(string)m.Attribute("identity")+":"+(string)m.Attribute("x")+","+(string)m.Attribute("y")+":"+(string)m.Attribute("width")+"x"+(string)m.Attribute("height")+":"+(string)m.Attribute("color")).OrderBy(x=>x));}
+ public static int WatchRescue(string identity,string token,uint parentPid){
+  if(!Worker.ValidIdentity(identity))return 1;
+  using(var parent=LocalBoundary.OpenProductWaitHandle(parentPid)){
+   if(parent==null)return 1;
+   return TestGuardian.RunWatch(token,parent,1500,1500,
+    ()=>Store.MatchesPending(Store.PendingPath,identity,token),
+    attempt=>{
+     try{
+      Run("recover",identity,attempt==0?1:0,6000,requestId:token);
+      Store.Log("独立復帰監視: 電源Onを確認");
+      return true;
+     }catch(Exception e){Store.Log(UiLanguage.Text("独立復帰監視: ")+Store.FormatException(e));return false;}
+    });
+  }
+ }
+ public static string Topology(XElement xml,bool includeRoutes=true){
+  string layout=string.Join(";",xml.Elements("monitor").Select(m=>
+   (string)m.Attribute("identity")+":"+(string)m.Attribute("x")+","+(string)m.Attribute("y")+":"+
+   (string)m.Attribute("width")+"x"+(string)m.Attribute("height")+":"+
+   (includeRoutes?(string)m.Attribute("color")+":"+(string)m.Attribute("route")+":"+(string)m.Attribute("rotation")+":"+(string)m.Attribute("scaling"):
+    LegacyTopologyColor((string)m.Attribute("color"))))
+   .OrderBy(x=>x,StringComparer.Ordinal));
+  return includeRoutes?(string)xml.Attribute("pathsComplete")+":"+layout:layout;
+ }
+ static string LegacyTopologyColor(string color){
+  // The previous key used the refresh-rate label formatted in the Windows locale.
+  const string suffix=" Hz";
+  if(color==null||!color.EndsWith(suffix,StringComparison.Ordinal))return color;
+  int separator=color.LastIndexOf(" · ",StringComparison.Ordinal);
+  if(separator<0)return color;
+  int start=separator+3;
+  if(color.Length<start+suffix.Length)return color;
+  double refresh;
+  return double.TryParse(color.Substring(start,color.Length-start-suffix.Length),NumberStyles.Float,CultureInfo.InvariantCulture,out refresh)
+   ?color.Substring(0,start)+refresh.ToString(CultureInfo.CurrentCulture)+suffix:color;
+ }
 }
 sealed class TestGuardian:IDisposable {
  EventWaitHandle ready, completed, aborted;
  Process child;
+ int exitWaiters;
  public int SleepDeadline { get; private set; }
+ public bool WatchMode { get; private set; }
+ public bool Disarmed { get; private set; }
  static string Name(string token,string suffix){return "Local\\AlienNap-Test-"+token+"-"+suffix;}
 
- public static TestGuardian Start(string identity,bool selftest=false){
-  string token=Guid.NewGuid().ToString("N");
+ public static TestGuardian Start(string identity,bool selftest=false,string token=null){
+  token=token??Guid.NewGuid().ToString("N");
   var guardian=new TestGuardian();
   try{
    guardian.ready=new EventWaitHandle(false,EventResetMode.ManualReset,Name(token,"ready"));
@@ -173,20 +351,62 @@ sealed class TestGuardian:IDisposable {
   }catch{guardian.Dispose();throw;}
  }
 
+ public static TestGuardian StartWatch(string identity,string token){
+  var guardian=new TestGuardian{WatchMode=true};
+  try{
+   guardian.ready=new EventWaitHandle(false,EventResetMode.ManualReset,Name(token,"ready"));
+   guardian.completed=new EventWaitHandle(false,EventResetMode.ManualReset,Name(token,"completed"));
+   guardian.aborted=new EventWaitHandle(false,EventResetMode.ManualReset,Name(token,"aborted"));
+   guardian.child=ChildRequest.Start("guardian",identity+"\n"+token+"\n"+UiLanguage.Selection+"\nwatch",false);
+   if(guardian.child==null)throw new IOException(UiLanguage.Text("独立復帰監視を起動できません。"));
+   return guardian;
+  }catch{guardian.Dispose();throw;}
+ }
+
  public bool HasExited { get { return child.HasExited; } }
+ public bool WaitingForExit { get { return Volatile.Read(ref exitWaiters)!=0; } }
+ public bool CanReap { get { return !WaitingForExit&&HasExited; } }
+ internal int ChildId { get { return child.Id; } }
+ public bool ProtectionLost { get { return WatchMode&&!Disarmed&&HasExited; } }
  public Task<bool> WaitUntilReady(int timeout){return Task.Run(()=>ready.WaitOne(timeout)&&!child.HasExited);}
  public void SleepFinished(){completed.Set();}
- public void AbortBeforeSleep(){aborted.Set();}
- public Task<int?> WaitForExit(int timeout){return Task.Run(()=>child.WaitForExit(timeout)?(int?)child.ExitCode:null);}
+ public void AbortBeforeSleep(){Disarmed=true;aborted.Set();}
+ public void Disarm(){Disarmed=true;try{aborted.Set();}catch(ObjectDisposedException){}}
+ public Task<int?> WaitForExit(int timeout){
+  // Claim the process before the worker starts, including when it is already exiting.
+  Interlocked.Increment(ref exitWaiters);
+  return Task.Run(()=>{
+   try{return child.WaitForExit(timeout)?(int?)child.ExitCode:null;}
+   finally{Interlocked.Decrement(ref exitWaiters);}
+  });
+ }
+
+ internal static bool IsArmed(string token){
+  Guid parsed;
+  if(!Guid.TryParseExact(token,"N",out parsed))return false;
+  try{
+   using(var life=Mutex.OpenExisting(Name(token,"life"),MutexRightsForHealth)){
+    if(!LocalBoundary.Acquire(life,0))return true;
+    life.ReleaseMutex();
+    return false;
+   }
+  }catch(WaitHandleCannotBeOpenedException){return false;}
+   catch(UnauthorizedAccessException){return false;}
+ }
+ const System.Security.AccessControl.MutexRights MutexRightsForHealth=
+  System.Security.AccessControl.MutexRights.Synchronize|System.Security.AccessControl.MutexRights.Modify;
 
  internal static int Run(string token,int parentTimeout,int delay,int retryDelay,Func<bool> recover){
   Guid parsed;
   if(!Guid.TryParseExact(token,"N",out parsed))return 1;
   try{
+   using(var life=new Mutex(false,Name(token,"life")))
    using(var ready=EventWaitHandle.OpenExisting(Name(token,"ready")))
    using(var completed=EventWaitHandle.OpenExisting(Name(token,"completed")))
    using(var aborted=EventWaitHandle.OpenExisting(Name(token,"aborted"))){
     // Holding these handles before signalling readiness keeps rescue possible if the UI exits.
+    if(!LocalBoundary.Acquire(life,0))return 1;
+    try{
     ready.Set();
     if(WaitHandle.WaitAny(new[]{aborted,completed},parentTimeout)==0)return 2;
     Thread.Sleep(delay);
@@ -195,6 +415,33 @@ sealed class TestGuardian:IDisposable {
      if(attempt<2)Thread.Sleep(retryDelay);
     }
     return 1;
+    }finally{life.ReleaseMutex();}
+   }
+  }catch(WaitHandleCannotBeOpenedException){return 1;}
+ }
+
+ internal static int RunWatch(string token,WaitHandle parentExited,int delay,int retryDelay,Func<bool> stillPending,Func<int,bool> recover){
+  Guid parsed;
+  if(parentExited==null||!Guid.TryParseExact(token,"N",out parsed))return 1;
+  try{
+   using(var life=new Mutex(false,Name(token,"life")))
+   using(var ready=EventWaitHandle.OpenExisting(Name(token,"ready")))
+   using(var completed=EventWaitHandle.OpenExisting(Name(token,"completed")))
+   using(var aborted=EventWaitHandle.OpenExisting(Name(token,"aborted"))){
+    if(!LocalBoundary.Acquire(life,0))return 1;
+    try{
+    ready.Set();
+    // Wait with zero polling until disarmed on normal wake/cancel or parent process termination.
+    if(WaitHandle.WaitAny(new WaitHandle[]{aborted,parentExited})==0)return 2;
+    if(delay>0)Thread.Sleep(delay);
+    if(stillPending!=null&&!stillPending())return 2;
+    for(int attempt=0;attempt<3;attempt++){
+     if(stillPending!=null&&!stillPending())return 2;
+     if(recover(attempt))return 0;
+     if(attempt<2&&retryDelay>0)Thread.Sleep(retryDelay);
+    }
+    return 1;
+    }finally{life.ReleaseMutex();}
    }
   }catch(WaitHandleCannotBeOpenedException){return 1;}
  }

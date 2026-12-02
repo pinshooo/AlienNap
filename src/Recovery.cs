@@ -1,9 +1,13 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml.Linq;
 
 namespace AlienNap {
- enum DdcFailure { Communication, TargetUnavailable, IdentityMismatch, WriteFailed, WakeUnconfirmed }
+ enum DdcFailure { Communication, TargetUnavailable, IdentityMismatch, WriteFailed, WakeUnconfirmed, Canceled }
 
  sealed class DdcException : System.IO.IOException {
   public DdcFailure Failure { get; private set; }
@@ -84,26 +88,42 @@ namespace AlienNap {
  sealed class PendingCleanup {
   public bool Waiting { get; private set; }
   public void Begin() { Waiting = true; }
-  public Exception Finish(Action saveProof, Action deleteRecord) {
+  public Exception Finish(Action saveProof, Action deleteRecord,Action migrate=null,Action<Exception> migrationFailed=null) {
    try {
     saveProof();
     deleteRecord();
     Waiting = false;
-    return null;
    } catch (Exception error) {
     return error;
    }
+   if(migrate!=null){
+    try{migrate();}
+    catch(Exception error){if(migrationFailed!=null)migrationFailed(error);}
+   }
+   return null;
   }
  }
 
+ sealed class DisplayChangeNotification {
+  int pending;
+  public bool Pending {get{return Volatile.Read(ref pending)!=0;}}
+  public void Receive(Action cancel,Action enqueue){
+   Interlocked.Increment(ref pending);
+   cancel();
+   enqueue();
+  }
+  public void Processed(){Interlocked.Decrement(ref pending);}
+ }
+
  sealed class DetectionRetry {
+  internal static readonly TimeSpan NotificationDelay=TimeSpan.FromSeconds(2.5);
   static readonly int[] BackoffSeconds = { 5, 10, 20, 40, 60, 120 };
   TimeSpan? notification, retry;
   int failures;
   string lastError;
 
   public void ScheduleNotification(TimeSpan now) {
-   notification=now.Add(TimeSpan.FromSeconds(2.5));
+   notification=now+NotificationDelay;
   }
   public void ScheduleRetry(TimeSpan now, bool enabled) {
    if (!enabled) { CancelRetry(); return; }
@@ -166,6 +186,111 @@ namespace AlienNap {
    Suspended=false;
    lastResume=now;
    return true;
+  }
+ }
+
+ sealed class SessionAvailability {
+  public bool Locked { get; private set; }
+  public bool ConsoleDisconnected { get; private set; }
+  public bool SleepBlocked { get { return Locked || ConsoleDisconnected; } }
+
+  public bool OnSwitch(Microsoft.Win32.SessionSwitchReason reason) {
+   switch (reason) {
+    case Microsoft.Win32.SessionSwitchReason.SessionLock:
+     if (Locked) return false;
+     Locked = true;
+     return true;
+    case Microsoft.Win32.SessionSwitchReason.SessionUnlock:
+     bool hadLock = Locked;
+     Locked = false;
+     return hadLock || !ConsoleDisconnected;
+    case Microsoft.Win32.SessionSwitchReason.ConsoleDisconnect:
+     if (ConsoleDisconnected) return false;
+     ConsoleDisconnected = true;
+     return true;
+    case Microsoft.Win32.SessionSwitchReason.ConsoleConnect:
+     bool hadDisconnect = ConsoleDisconnected;
+     ConsoleDisconnected = false;
+     return hadDisconnect || !Locked;
+    default:
+     return false;
+   }
+  }
+ }
+
+ static class RecoveryPolicy {
+  public static uint? ReadPower(XElement status){
+   var power=status.Element("power");
+   return power!=null&&(bool?)power.Attribute("ok")==true?(uint?)power.Attribute("current"):null;
+  }
+
+  internal static async Task<XElement> ConfirmTestWake(string topology,Action checkContext,Func<int,Task<XElement>> read,
+   Action confirmedOn,Action<string> log,Func<int> elapsed=null,Func<int,Task> wait=null){
+   const int budget=10000, interval=500, readTimeout=2000;
+   if(elapsed==null){
+    var clock=Stopwatch.StartNew();
+    elapsed=()=> (int)clock.ElapsedMilliseconds;
+   }
+   wait=wait??(ms=>Task.Delay(ms));
+   int attempts=0;
+   string reason="SafetyConditionChanged", lastRead="None";
+   try{
+    while(true){
+     reason="SafetyConditionChanged";
+     checkContext();
+     int remaining=budget-elapsed();
+     if(remaining<=0){
+      reason="Deadline";
+      throw new IOException(UiLanguage.Text("復帰送信後の電源Onを確認できません。"));
+     }
+     XElement status=null;
+     uint? d6=null;
+     attempts++;
+     reason="ReadError";
+     try{
+      status=await read(Math.Min(remaining,readTimeout));
+      d6=ReadPower(status);
+      reason=d6==1?"On":d6.HasValue?"NotOn":"D6ReadFailed";
+     }catch(DdcException e){
+      reason=e.Failure.ToString();
+      if(e.Failure!=DdcFailure.Communication)throw;
+     }catch(IOException){reason="ReadIO";}
+      catch(TimeoutException){reason="ReadTimeout";}
+     finally{
+      lastRead=reason;
+      log("safety-wake attempt="+attempts+" d6_ok="+d6.HasValue+" d6="+
+       (d6.HasValue?"0x"+d6.Value.ToString("X2"):"-")+" elapsed_ms="+elapsed()+" result="+reason);
+     }
+     if(d6==1)confirmedOn();
+     reason="SafetyConditionChanged";
+     checkContext();
+     if(status!=null&&Client.Topology(status)!=topology){
+      reason="TopologyChanged";
+      throw new IOException(UiLanguage.Text("復帰状態または表示構成が一致しません。PowerNapは無効です。"));
+     }
+     if(d6==1&&elapsed()<budget)return status;
+     remaining=budget-elapsed();
+     if(remaining>0)await wait(Math.Min(interval,remaining));
+    }
+   }catch(Exception){
+    log("safety-wake failed attempts="+attempts+" elapsed_ms="+elapsed()+" reason="+reason+" last_read="+lastRead);
+    throw;
+   }
+  }
+
+  public static bool ShouldHoldAfterWake(bool observedExternal, bool manualWakeRequested, bool startupPending) {
+   return observedExternal || manualWakeRequested || startupPending;
+  }
+  public static bool ReapExitedGuardian(ref TestGuardian guardian,bool inUse,bool pending,string target,TimeSpan now,WakeRetry recovery,ManualWakeHold hold){
+   if(inUse||guardian==null||!guardian.CanReap)return false;
+   bool lost=pending&&guardian.ProtectionLost;
+   guardian.Dispose();
+   guardian=null;
+   if(lost){
+    hold.Begin(now);
+    recovery.RequestImmediate(target,now);
+   }
+   return lost;
   }
  }
 

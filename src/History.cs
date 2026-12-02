@@ -44,7 +44,7 @@ namespace AlienNap {
       kind=HistoryKind.Brightness;detail=UiLanguage.Text("輝度を ")+value+UiLanguage.Text("% に変更");
      }else if(detail.StartsWith("CLI",StringComparison.Ordinal)||detail.StartsWith("起動: AlienNap ",StringComparison.Ordinal)){
       kind=HistoryKind.App;
-     }else if(detail.StartsWith("外部点灯を確認: ",StringComparison.Ordinal)||detail.StartsWith("手動スクリーンセーバー",StringComparison.Ordinal)||detail.StartsWith("電源イベント: ",StringComparison.Ordinal)||detail.EndsWith("の状態確認: 正常",StringComparison.Ordinal)){
+     }else if(detail.StartsWith("外部点灯を確認: ",StringComparison.Ordinal)||detail.StartsWith("手動スクリーンセーバー",StringComparison.Ordinal)||detail.StartsWith("電源イベント: ",StringComparison.Ordinal)||detail.StartsWith("セッションイベント: ",StringComparison.Ordinal)||detail.StartsWith("消灯要求を送信前に取り消し",StringComparison.Ordinal)||detail.StartsWith("消灯送信後に取り消し条件を検出",StringComparison.Ordinal)||detail.EndsWith("の状態確認: 正常",StringComparison.Ordinal)){
       kind=HistoryKind.Power;
      }else if(detail.StartsWith("復帰後の輝度取得成功: ",StringComparison.Ordinal)){
       kind=HistoryKind.Brightness;

@@ -1,6 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Xml.Linq;
 using Microsoft.Win32;
@@ -45,31 +48,123 @@ static class Native {
  [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags,out uint paths,out uint modes);
  [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags,ref uint paths,IntPtr path,ref uint modes,IntPtr mode,IntPtr topology);
  [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(IntPtr packet);
- public static Device GetDevice(string name,uint i) { Device d=new Device(); d.cb=Marshal.SizeOf(typeof(Device)); EnumDisplayDevices(name,i,ref d,1); return d; }
- static void Header(IntPtr p,int type,int size,IntPtr path,int adapterOffset,int idOffset) { for(int i=0;i<size;i++) Marshal.WriteByte(p,i,0); Marshal.WriteInt32(p,0,type); Marshal.WriteInt32(p,4,size); Marshal.WriteInt64(p,8,Marshal.ReadInt64(path,adapterOffset)); Marshal.WriteInt32(p,16,Marshal.ReadInt32(path,idOffset)); }
- public static Dictionary<string,string> ColorInfo() {
-  var result=new Dictionary<string,string>(); uint pc,mc; if(GetDisplayConfigBufferSizes(2,out pc,out mc)!=0)return result;
-  IntPtr paths=Marshal.AllocHGlobal((int)pc*72),modes=Marshal.AllocHGlobal((int)mc*64),packet=Marshal.AllocHGlobal(420);
-  try {if(QueryDisplayConfig(2,ref pc,paths,ref mc,modes,IntPtr.Zero)!=0)return result;
-   for(int i=0;i<pc;i++){IntPtr p=IntPtr.Add(paths,i*72); Header(packet,1,84,p,0,8); if(DisplayConfigGetDeviceInfo(packet)!=0)continue; string gdi=Marshal.PtrToStringUni(IntPtr.Add(packet,20)); Header(packet,9,32,p,20,28); string color="HDR状態不明"; if(DisplayConfigGetDeviceInfo(packet)==0){int f=Marshal.ReadInt32(packet,20); color=(f&2)!=0?"HDR / Advanced Color 有効":"SDR";} uint n=(uint)Marshal.ReadInt32(p,48),d=(uint)Marshal.ReadInt32(p,52); result[gdi]=color+ (d==0?"":" · "+Math.Round((double)n/d,2)+" Hz"); }
-  }finally{Marshal.FreeHGlobal(paths);Marshal.FreeHGlobal(modes);Marshal.FreeHGlobal(packet);} return result;
+ static string MonitorId(string devicePath){
+  if(string.IsNullOrEmpty(devicePath))return null;
+  string[] parts=devicePath.Split('#');
+  return parts.Length>=3&&parts[0].EndsWith("DISPLAY",StringComparison.OrdinalIgnoreCase)&&
+   parts[1].Length>0&&parts[2].Length>0?"DISPLAY\\"+parts[1]+"\\"+parts[2]:null;
  }
- public static List<Monitor> Monitors() {
-  var list=new List<Monitor>(); var colors=ColorInfo();
-  EnumProc proc=delegate(IntPtr h,IntPtr dc,IntPtr rect,IntPtr data){Info info=new Info();info.cb=Marshal.SizeOf(typeof(Info));if(!GetMonitorInfo(h,ref info))return true;
-   for(uint i=0;i<16;i++){Device d=GetDevice(info.Name,i);if(string.IsNullOrEmpty(d.Id))break;
-    string[] parts=d.Id.Split('#'); string id=parts.Length>=3?"DISPLAY\\"+parts[1]+"\\"+parts[2]:d.Id; string model="",serial="",hash="";byte[] edid=null;
+ static void Header(IntPtr p,int type,int size,IntPtr path,int adapterOffset,int idOffset) { for(int i=0;i<size;i++) Marshal.WriteByte(p,i,0); Marshal.WriteInt32(p,0,type); Marshal.WriteInt32(p,4,size); Marshal.WriteInt64(p,8,Marshal.ReadInt64(path,adapterOffset)); Marshal.WriteInt32(p,16,Marshal.ReadInt32(path,idOffset)); }
+ static List<DisplayRoute> ActiveRoutes() {
+  for(int attempt=0;attempt<3;attempt++){
+   uint pc,mc; if(GetDisplayConfigBufferSizes(2,out pc,out mc)!=0)return null;
+   IntPtr paths=Marshal.AllocHGlobal((int)pc*72),modes=Marshal.AllocHGlobal((int)mc*64),packet=Marshal.AllocHGlobal(420);
+   try {
+    int status=QueryDisplayConfig(2,ref pc,paths,ref mc,modes,IntPtr.Zero);
+    if(status==122)continue;
+    if(status!=0)return null;
+    var result=new List<DisplayRoute>();
+    for(int i=0;i<pc;i++){
+     IntPtr p=IntPtr.Add(paths,i*72);
+     // DISPLAYCONFIG_PATH_INFO contains source at offset 0 and target at 20.
+     Header(packet,1,84,p,0,8);
+     string gdi=DisplayConfigGetDeviceInfo(packet)==0?Marshal.PtrToStringUni(IntPtr.Add(packet,20)):null;
+     Header(packet,2,420,p,20,28);
+     bool targetKnown=DisplayConfigGetDeviceInfo(packet)==0&&Marshal.ReadInt32(p,60)!=0&&(Marshal.ReadInt32(p,68)&1)!=0;
+     string endpoint=targetKnown?MonitorId(Marshal.PtrToStringUni(IntPtr.Add(packet,164))):null;
+     int connector=targetKnown?Marshal.ReadInt32(packet,32):-1;
+     Header(packet,4,276,p,20,28); // GET_ADAPTER_NAME uses the target adapter, with id zero.
+     Marshal.WriteInt32(packet,16,0);
+     string adapter=DisplayConfigGetDeviceInfo(packet)==0?Marshal.PtrToStringUni(IntPtr.Add(packet,20)):null;
+     Header(packet,9,32,p,20,28);
+     string color="HDR状態不明";
+     if(DisplayConfigGetDeviceInfo(packet)==0)color=(Marshal.ReadInt32(packet,20)&2)!=0?"HDR / Advanced Color 有効":"SDR";
+     uint n=(uint)Marshal.ReadInt32(p,48),d=(uint)Marshal.ReadInt32(p,52);
+     if(d!=0)color+=" · "+Math.Round((double)n/d,2).ToString(CultureInfo.InvariantCulture)+" Hz";
+     result.Add(new DisplayRoute(gdi,endpoint,adapter,Marshal.ReadInt32(p,36),connector,
+      Marshal.ReadInt32(p,40),Marshal.ReadInt32(p,44),color));
+    }
+    return result;
+   }finally{Marshal.FreeHGlobal(paths);Marshal.FreeHGlobal(modes);Marshal.FreeHGlobal(packet);}
+  }
+  return null;
+ }
+ internal static bool BindDisplayRoutes(List<Monitor> monitors,List<DisplayRoute> routes,bool enumerationComplete){
+  if(routes==null)return false;
+  // Keep the existing color read for brightness, including when another display is missing.
+  foreach(var monitor in monitors){
+   var linked=routes.Where(route=>string.Equals(route.Gdi,monitor.Gdi,StringComparison.OrdinalIgnoreCase)).ToArray();
+   if(linked.Length==1)monitor.Color=linked[0].Color;
+  }
+  if(!enumerationComplete||routes.Count==0||routes.Count!=monitors.Count)return false;
+  var sources=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  var endpoints=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+  var outputs=new HashSet<string>(StringComparer.Ordinal);
+  foreach(var route in routes){
+   if(string.IsNullOrEmpty(route.Gdi)||string.IsNullOrEmpty(route.MonitorId)||route.Key==null||
+     route.Rotation<1||route.Rotation>4||route.Scaling<1||route.Scaling>5||
+     !sources.Add(route.Gdi)||!endpoints.Add(route.MonitorId)||!outputs.Add(route.Key))return false;
+   var linked=monitors.Where(m=>string.Equals(m.Gdi,route.Gdi,StringComparison.OrdinalIgnoreCase)&&
+    string.Equals(m.Id,route.MonitorId,StringComparison.OrdinalIgnoreCase)).ToArray();
+   if(linked.Length!=1)return false;
+   linked[0].Route=route;
+  }
+  return true;
+ }
+ public static List<Monitor> Monitors(out bool pathsComplete) {
+  var list=new List<Monitor>();
+  bool complete=true;
+  EnumProc proc=delegate(IntPtr h,IntPtr dc,IntPtr rect,IntPtr data){
+   Info info=new Info();info.cb=Marshal.SizeOf(typeof(Info));
+   if(!GetMonitorInfo(h,ref info)){complete=false;return true;}
+   uint i;
+   for(i=0;i<16;i++){
+    Device d=new Device();d.cb=Marshal.SizeOf(typeof(Device));
+    if(!EnumDisplayDevices(info.Name,i,ref d,1)){if(i==0)complete=false;break;}
+    if(string.IsNullOrEmpty(d.Id)){complete=false;break;}
+    string id=MonitorId(d.Id);
+    if(id==null){
+     complete=false;
+     string[] parts=d.Id.Split('#');
+     id=parts.Length>=3?"DISPLAY\\"+parts[1]+"\\"+parts[2]:d.Id;
+    }
+    string model="",serial="",hash="";byte[] edid=null;
     using(var key=Registry.LocalMachine.OpenSubKey("SYSTEM\\CurrentControlSet\\Enum\\"+id+"\\Device Parameters")){if(key!=null)edid=key.GetValue("EDID") as byte[];}
     if(edid!=null&&edid.Length>=128){int sum=0;for(int j=0;j<128;j++)sum+=edid[j];if((sum&255)==0){for(int j=54;j<=108;j+=18){if(edid[j]==0&&edid[j+1]==0&&edid[j+2]==0){string s=Encoding.ASCII.GetString(edid,j+5,13).Trim('\0','\r','\n',' ');if(edid[j+3]==252)model=s;if(edid[j+3]==255)serial=s;}} using(var sha=System.Security.Cryptography.SHA256.Create()) hash=BitConverter.ToString(sha.ComputeHash(edid)).Replace("-","");}}
-    list.Add(new Monitor{H=h,Gdi=info.Name,Id=id,Model=model,Serial=serial,Hash=hash,Description=d.Description,Color=colors.ContainsKey(info.Name)?colors[info.Name]:"HDR状態不明",X=info.l,Y=info.t,Width=info.r-info.l,Height=info.b-info.t});
-   }return true;}; EnumDisplayMonitors(IntPtr.Zero,IntPtr.Zero,proc,IntPtr.Zero); GC.KeepAlive(proc);return list;
+    list.Add(new Monitor{H=h,Gdi=info.Name,Id=id,Model=model,Serial=serial,Hash=hash,Description=d.Description,Color="HDR状態不明",X=info.l,Y=info.t,Width=info.r-info.l,Height=info.b-info.t});
+   }
+   if(i==16)complete=false;
+   return true;
+  };
+  bool enumerated=EnumDisplayMonitors(IntPtr.Zero,IntPtr.Zero,proc,IntPtr.Zero);
+  GC.KeepAlive(proc);
+  pathsComplete=BindDisplayRoutes(list,ActiveRoutes(),enumerated&&complete);
+  return list;
+ }
+}
+sealed class DisplayRoute {
+ public readonly string Gdi,MonitorId,Key,Color;
+ public readonly int Rotation,Scaling;
+
+ public DisplayRoute(string gdi,string monitorId,string adapter,int technology,int connector,int rotation,int scaling,string color){
+  Gdi=gdi;MonitorId=monitorId;Rotation=rotation;Scaling=scaling;Color=color;
+  if(!string.IsNullOrWhiteSpace(adapter)&&connector>=0&&technology!=-1){
+   // Adapter device interface and connector metadata survive GDI/source/target index reassignment.
+   string route=adapter.ToUpperInvariant()+"\n"+technology.ToString(CultureInfo.InvariantCulture)+"\n"+connector.ToString(CultureInfo.InvariantCulture);
+   using(var sha=SHA256.Create())Key=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(route))).Replace("-","");
+  }
  }
 }
 sealed class Monitor {
  public IntPtr H; public string Gdi,Id,Model,Serial,Hash,Description,Color;public int X,Y,Width,Height;
+ public DisplayRoute Route;
  public bool Target {get{return string.Equals(Model,"AW3426DW",StringComparison.OrdinalIgnoreCase)&&Id.StartsWith("DISPLAY\\DEL",StringComparison.OrdinalIgnoreCase)&&Hash.Length==64;}}
  public string Identity {get{return Id+"|"+Hash;}}
- public XElement Xml(){return new XElement("monitor",new XAttribute("id",Id),new XAttribute("identity",Identity),new XAttribute("model",Model),new XAttribute("serial",Serial),new XAttribute("gdi",Gdi),new XAttribute("color",Color),new XAttribute("x",X),new XAttribute("y",Y),new XAttribute("width",Width),new XAttribute("height",Height),new XAttribute("target",Target));}
+ public XElement Xml(){
+  var row=new XElement("monitor",new XAttribute("id",Id),new XAttribute("identity",Identity),new XAttribute("model",Model),new XAttribute("serial",Serial),new XAttribute("gdi",Gdi),new XAttribute("color",Color),new XAttribute("x",X),new XAttribute("y",Y),new XAttribute("width",Width),new XAttribute("height",Height),new XAttribute("target",Target));
+  if(Route!=null)row.Add(new XAttribute("route",Route.Key),new XAttribute("rotation",Route.Rotation),new XAttribute("scaling",Route.Scaling));
+  return row;
+ }
 }
 static class Worker {
  public const string BrightnessReadCommand="brightness-read";
@@ -105,11 +200,34 @@ static class Worker {
    throw new DdcException(DdcFailure.TargetUnavailable,UiLanguage.Text("複製表示または曖昧なモニター経路です。"));
   return target;
  }
- static void WriteVcp(IntPtr handle,byte code,uint value,int deadline=0){
-  if(!LocalBoundary.IsConsole)throw new DdcException(DdcFailure.Communication,"The interactive console changed.");
+ internal static void GuardWrite(bool isConsole,int deadline,Func<bool> isCanceled){
+  if(!isConsole)throw new DdcException(DdcFailure.Communication,"The interactive console changed.");
   if(OperationDeadline.Expired(deadline))throw new DdcException(DdcFailure.Communication,"Control request expired.");
+  if(isCanceled!=null&&isCanceled())throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
+ }
+ static void SendVcp(IntPtr handle,byte code,uint value){
   if(!Native.SetVCPFeature(handle,code,value))
    throw new DdcException(DdcFailure.WriteFailed,UiLanguage.Text("VCP書き込み失敗: ")+Marshal.GetLastWin32Error());
+ }
+ static void WriteVcp(IntPtr handle,byte code,uint value,int deadline=0){
+  GuardWrite(LocalBoundary.IsConsole,deadline,null);
+  SendVcp(handle,code,value);
+ }
+ // Call with the same DDC mutex held for validation, the write and power readback.
+ internal static void WithCurrentRequest(string path,string identity,string requestId,Action action){
+  Store.WithPendingLock(path,()=>{
+   if(!Store.MatchesPending(path,identity,requestId))
+    throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
+   action();
+  });
+ }
+ internal static void SendSleep(string path,string identity,string requestId,int deadline,Func<bool> canSleep,Action send){
+  if(string.IsNullOrEmpty(requestId))throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
+  WithCurrentRequest(path,identity,requestId,()=>{
+   GuardWrite(true,deadline,()=>SleepCancellation.IsCanceled(requestId)||!canSleep()||!TestGuardian.IsArmed(requestId));
+   GuardWrite(true,deadline,()=>SleepCancellation.IsCanceled(requestId));
+   send();
+  });
  }
  internal static bool SleepWindowExpired(int now,int deadline){
   return deadline!=0&&unchecked(now-deadline)>=0;
@@ -125,24 +243,53 @@ static class Worker {
   waitForMonitor();
   if(!isOn())throw new DdcException(DdcFailure.WakeUnconfirmed,UiLanguage.Text("復帰送信後の電源Onを確認できません。"));
  }
- internal static int Run(string[] args,int operationDeadline){
+ internal static void RecoverRequest(string path,string identity,string requestId,bool checkFirst,Func<bool> isOn,Action wake,Action waitForMonitor){
+  Action recover=()=>RecoverPower(checkFirst,isOn,wake,waitForMonitor);
+  if(string.IsNullOrEmpty(requestId))recover(); // Legacy beta.1 records and explicit wake without a record.
+  else WithCurrentRequest(path,identity,requestId,recover);
+ }
+ internal static int Run(string[] args,int operationDeadline,string requestId=null,string proof=null){
   if(!LocalBoundary.IsConsole)return 1;
   Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false)){AutoFlush=true});
-  using(var machine=LocalBoundary.MachineMutex("DDC")){
-   if(machine==null){Console.Write(new XElement("error",UiLanguage.Text("DDC通信の排他ロックを開けません。")));return 1;}
-   if(!LocalBoundary.Acquire(machine,2000)){Console.Write(new XElement("error",UiLanguage.Text("別のDDC通信が処理中です。")));return 1;}
+  try{
+   if(args[1]=="sleep"&&(SleepCancellation.IsCanceled(requestId)||!ProofConfiguration.IsFingerprint(proof)))
+    throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
+   return WithDdc(()=>RunCore(args,operationDeadline,requestId,proof));
+  }catch(DdcException ex){Console.Write(new XElement("error",new XAttribute("kind",ex.Failure),ex.Message));return 1;}
+   catch(Exception ex){Console.Write(new XElement("error",Store.FormatException(ex)));return 1;}
+ }
+ internal static int WithDdc(Func<int> run,string lease="DDC"){
+  using(var machine=LocalBoundary.MachineMutex(lease)){
+   if(machine==null)throw new DdcException(DdcFailure.Communication,UiLanguage.Text("DDC通信の排他ロックを開けません。"));
+   if(!LocalBoundary.Acquire(machine,2000))throw new DdcException(DdcFailure.Communication,UiLanguage.Text("別のDDC通信が処理中です。"));
    try{
-    using(var mutex=new System.Threading.Mutex(false,"Local\\AlienNap-DDC-Serial")){
-     if(!LocalBoundary.Acquire(mutex,1000)){Console.Write(new XElement("error",UiLanguage.Text("別のDDC通信が処理中です。")));return 1;}
-     try{return RunCore(args,operationDeadline);}
+    using(var mutex=new System.Threading.Mutex(false,"Local\\AlienNap-"+lease+"-Serial")){
+     if(!LocalBoundary.Acquire(mutex,1000))throw new DdcException(DdcFailure.Communication,UiLanguage.Text("別のDDC通信が処理中です。"));
+     try{return run();}
      finally{mutex.ReleaseMutex();}
     }
    }finally{machine.ReleaseMutex();}
   }
  }
- static int RunCore(string[] args,int operationDeadline){ try {
+ internal static bool MatchesSleepConfiguration(XElement snapshot,string target,string proof){
+  var current=ProofConfiguration.Read(snapshot);
+  return current!=null&&current.Matches(proof,target);
+ }
+ static bool SleepConfigurationStillMatches(Monitor target,string proof){
+  bool complete;
+  var current=Native.Monitors(out complete);
+  return complete&&current.Any(m=>m.Target&&m.Identity==target.Identity&&m.H==target.H&&m.Gdi==target.Gdi)&&
+   MatchesSleepConfiguration(MonitorSnapshot(current,complete),target.Identity,proof);
+ }
+ internal static XElement MonitorSnapshot(List<Monitor> list,bool complete){
+  return new XElement("result",new XAttribute("pathsComplete",complete),list.Select(m=>m.Xml()));
+ }
+ static int RunCore(string[] args,int operationDeadline,string requestId,string proof){
+  if(args[1]=="sleep"&&(string.IsNullOrEmpty(requestId)||SleepCancellation.IsCanceled(requestId)))
+   throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
   string identity=RequestedIdentity(args);
-  var list=Native.Monitors();var root=new XElement("result");foreach(var m in list)root.Add(m.Xml());
+  bool complete;
+  var list=Native.Monitors(out complete);var root=MonitorSnapshot(list,complete);
   if(args[1]=="scan"){Console.Write(root);return 0;}
   // One logical display must map to one active EDID and one physical handle.
   var target=SelectTarget(list,identity);
@@ -151,15 +298,24 @@ static class Worker {
   try{IntPtr h=handles[0].Handle;uint t,c,max;
    if(args[1]=="recover"){
     bool checkFirst=args.Length>3&&args[3]=="1";
-    RecoverPower(checkFirst,()=>PowerIsOn(h),()=>WriteVcp(h,0xD6,1),()=>System.Threading.Thread.Sleep(300));
+    RecoverRequest(Store.PendingPath,target.Identity,requestId,checkFirst,()=>PowerIsOn(h),()=>WriteVcp(h,0xD6,1),()=>System.Threading.Thread.Sleep(300));
    }else if(IsWrite(args[1])){
     byte code=args[1]=="brightness"?(byte)0x10:(byte)0xD6;uint value=args[1]=="wake"?1u:4u;
-    if(args[1]=="sleep"){uint len; if(!Native.GetCapabilitiesStringLength(h,out len)||len==0||len>65535)throw new Exception(UiLanguage.Text("電源対応値を確認できません"));var caps=new StringBuilder((int)len);if(!Native.CapabilitiesRequestAndCapabilitiesReply(h,caps,len)||!System.Text.RegularExpressions.Regex.IsMatch(caps.ToString(),@"\bD6\([^)]*\b04\b",System.Text.RegularExpressions.RegexOptions.IgnoreCase))throw new Exception(UiLanguage.Text("D6=04を申告していません"));}
-    if(code==0x10){uint percent;if(args.Length<4||!uint.TryParse(args[3],out percent)||percent>100)throw new Exception(UiLanguage.Text("輝度は0〜100で指定してください。"));if(target.Color.StartsWith("HDR")||target.Color.Contains("不明"))throw new Exception(UiLanguage.Text("HDRまたは状態不明のため輝度変更を停止しました。"));if(!Native.GetVCPFeatureAndVCPFeatureReply(h,0x10,out t,out c,out max)||max==0)throw new Exception(UiLanguage.Text("輝度取得失敗"));value=(uint)Math.Round(max*percent/100.0);}
-    int deadline;
-    if(args[1]=="sleep"&&args.Length>3&&(!int.TryParse(args[3],out deadline)||SleepWindowExpired(Environment.TickCount,deadline)))
-     throw new DdcException(DdcFailure.Communication,UiLanguage.Text("安全確認テストの消灯可能時間を過ぎました。"));
-    WriteVcp(h,code,value,operationDeadline);root.SetAttributeValue("written",value);
+    if(args[1]=="sleep"){
+     if(SleepCancellation.IsCanceled(requestId)||!MatchesSleepConfiguration(root,target.Identity,proof))
+      throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
+     uint len; if(!Native.GetCapabilitiesStringLength(h,out len)||len==0||len>65535)throw new DdcException(DdcFailure.Communication,UiLanguage.Text("電源対応値を確認できません"));var caps=new StringBuilder((int)len);if(!Native.CapabilitiesRequestAndCapabilitiesReply(h,caps,len)||!System.Text.RegularExpressions.Regex.IsMatch(caps.ToString(),@"\bD6\([^)]*\b04\b",System.Text.RegularExpressions.RegexOptions.IgnoreCase))throw new DdcException(DdcFailure.Communication,UiLanguage.Text("D6=04を申告していません"));
+    }
+    if(code==0x10){uint percent;if(args.Length<4||!uint.TryParse(args[3],out percent)||percent>100)throw new DdcException(DdcFailure.Communication,UiLanguage.Text("輝度は0〜100で指定してください。"));if(target.Color.StartsWith("HDR")||target.Color.Contains("不明"))throw new DdcException(DdcFailure.Communication,UiLanguage.Text("HDRまたは状態不明のため輝度変更を停止しました。"));if(!Native.GetVCPFeatureAndVCPFeatureReply(h,0x10,out t,out c,out max)||max==0)throw new DdcException(DdcFailure.Communication,UiLanguage.Text("輝度取得失敗"));value=(uint)Math.Round(max*percent/100.0);}
+    if(args[1]=="sleep"){
+     int testDeadline=args.Length>3?int.Parse(args[3],System.Globalization.CultureInfo.InvariantCulture):0;
+     SendSleep(Store.PendingPath,target.Identity,requestId,operationDeadline,
+      ()=>SleepConfigurationStillMatches(target,proof)&&LocalBoundary.CanSwitchOff&&!SleepWindowExpired(Environment.TickCount,testDeadline),
+      ()=>SendVcp(h,code,value));
+    }else if(args[1]=="wake"&&!string.IsNullOrEmpty(requestId)){
+     WithCurrentRequest(Store.PendingPath,target.Identity,requestId,()=>WriteVcp(h,code,value,operationDeadline));
+    }else WriteVcp(h,code,value,operationDeadline);
+    root.SetAttributeValue("written",value);
    }else if(args[1]==BrightnessReadCommand||args[1]=="status"||args[1]=="capabilities"){
     bool ok=Native.GetVCPFeatureAndVCPFeatureReply(h,0x10,out t,out c,out max);
     int error=ok?0:Marshal.GetLastWin32Error();
@@ -170,10 +326,9 @@ static class Worker {
      ok=Native.GetVCPFeatureAndVCPFeatureReply(h,0xD6,out t,out c,out max);root.Add(new XElement("power",new XAttribute("ok",ok),new XAttribute("current",c)));
      if(args[1]=="capabilities"){uint n;if(Native.GetCapabilitiesStringLength(h,out n)&&n>0&&n<65536){var s=new StringBuilder((int)n);if(Native.CapabilitiesRequestAndCapabilitiesReply(h,s,n))root.Add(new XElement("capabilities",s.ToString()));}}
     }
-   }else throw new Exception(UiLanguage.Text("不明なコマンド"));
+   }else throw new DdcException(DdcFailure.Communication,UiLanguage.Text("不明なコマンド"));
   }finally{foreach(var p in handles)if(p.Handle!=IntPtr.Zero)Native.DestroyPhysicalMonitor(p.Handle);}
   Console.Write(root);return 0;
- }catch(DdcException ex){Console.Write(new XElement("error",new XAttribute("kind",ex.Failure),ex.Message));return 1;}
- catch(Exception ex){Console.Write(new XElement("error",ex.Message));return 1;}}
+ }
 }
 }

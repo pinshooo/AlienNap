@@ -1,15 +1,15 @@
-# Upgrade from 1.3.0 and roll back
+# Upgrade to beta.2 and roll back
 
 [日本語](../ja/upgrade-rollback.md)
 
 Both versions share settings, logs, and the pending wake record in `%LOCALAPPDATA%\AlienNap`, as well as the current user's start-at-sign-in entry. Use the same Windows account and run one version at a time. Make sure you can reach the monitor's physical power button before starting.
 
-## Upgrade to 1.4.0-beta.1
+## Upgrade from 1.3.0 or beta.1
 
-1. Note the 1.3.0 executable location, whether PowerNap and start-at-sign-in are enabled, and which shortcuts Stream Deck uses. Wait for any safety check or panel maintenance to finish. Use **Wake** if needed, and verify that the AW3426DW is on and the pending wake record has cleared. If wake is unconfirmed, stop the upgrade and keep the record.
-2. Disable PowerNap and **Start in the tray at Windows sign-in** in 1.3.0, then quit from the tray. After it exits, back up `%LOCALAPPDATA%\AlienNap` outside the public release folder. Keep the original 1.3.0 folder and shortcuts. The backup can contain device identifiers.
+1. Note the previous executable location, whether PowerNap and start-at-sign-in are enabled, and which shortcuts Stream Deck uses. Wait for any safety check or panel maintenance to finish. Use **Wake** if needed, and verify that the AW3426DW is on and the pending wake record has cleared. If wake is unconfirmed, stop the upgrade and keep the record.
+2. Disable PowerNap and **Start in the tray at Windows sign-in** in the previous version, then quit from the tray. After it exits, back up `%LOCALAPPDATA%\AlienNap` outside the public release folder. Keep the previous program folder and shortcuts. The backup can contain device identifiers.
 3. Verify the ZIP's SHA-256 and extract it into a separate folder. Keep the EXE and its `.exe.config` together and start the beta manually as a standard user at the physical console. Confirm that the target is the AW3426DW and PowerNap is off. Use **Redetect / Refresh values** to verify readback.
-4. Before resuming normal use, run the beta's **Safety check**. Confirm that only the target turns off and wakes, and that the other displays and window layout stay the same. Then re-enable PowerNap and start-at-sign-in as needed. Point Stream Deck to shortcuts generated for the beta executable and verify **Refresh** first.
+4. Before resuming normal use, run **Safety check** for each configuration you use. Imported safety records require re-confirmation. Then re-enable PowerNap and start-at-sign-in as needed. Point Stream Deck to shortcuts generated for the beta executable and verify **Refresh** first. See the [operation guide](operation.md).
 
 ## Hardware checks
 
@@ -18,9 +18,11 @@ Both versions share settings, logs, and the pending wake record in `%LOCALAPPDAT
 3. Check the screen saver and PowerNap, connection changes, external wake notifications, and screen sharing with the connection setup you will use. On a shared PC, also check account and session switching with all displays awake.
 4. Stop if wake cannot be confirmed. Keep the wake record, use the physical power button, and wait for the record to clear before further tests or rollback.
 
-## Roll back to 1.3.0
+## Roll back to 1.3.0 or beta.1
+
+Beta.2 reads pending wake records from beta.1. When rolling back from beta.2 to beta.1 or earlier, verify power On and wait for the pending record to clear before switching versions. Older versions cannot use request-ID wake records or the beta.2 configuration list. Restore the previous settings backup.
 
 1. Confirm the AW3426DW is on and the pending wake record has cleared. If wake remains unconfirmed, keep the record and follow [Troubleshooting](troubleshooting.md).
 2. Disable PowerNap and start-at-sign-in in the beta, then quit from the tray. If you need the beta's settings or logs, make a separate backup of the shared folder after the beta exits.
 3. Restore `settings.xml` in `%LOCALAPPDATA%\AlienNap` from the pre-upgrade backup. If there was no settings file before the upgrade, move the beta's settings file outside the shared folder. You can keep the existing logs. Leave any old wake record in the backup.
-4. Start 1.3.0 manually from its original location and confirm the version and connection. Repeat its safety check if the display configuration changed. Restore your recorded PowerNap and start-at-sign-in preferences as needed, then point Stream Deck back to its original shortcuts.
+4. Start the previous executable from its original location and confirm the version and connection. Repeat its safety check if the display configuration changed. Restore your recorded PowerNap and start-at-sign-in preferences as needed, then point Stream Deck back to its original shortcuts.
