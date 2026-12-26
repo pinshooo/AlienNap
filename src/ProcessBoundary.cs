@@ -202,8 +202,7 @@ namespace AlienNap {
   }
   internal static string Receive(string ticket,out uint serverPid){
    serverPid=0;
-   Guid parsed;
-   if(!Guid.TryParseExact(ticket,"N",out parsed))return null;
+   if(!Store.ValidRequestId(ticket))return null;
    try{
     using(var pipe=LocalBoundary.ClientPipe(Name(ticket))){
      pipe.Connect(ConnectionBudget);
@@ -233,8 +232,7 @@ namespace AlienNap {
   }
   public static bool IsCanceled(string token){
    if(string.IsNullOrEmpty(token))return false;
-   Guid parsed;
-   if(!Guid.TryParseExact(token,"N",out parsed))return true;
+   if(!Store.ValidRequestId(token))return true;
    try{
     using(var ev=EventWaitHandle.OpenExisting(Prefix+token))
      return ev.WaitOne(0);

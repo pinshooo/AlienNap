@@ -2,7 +2,15 @@
 
 [日本語](../ja/operation.md)
 
+## Additional delay in beta.3
+
+In Settings / Connections, enter a whole number from 0 to 86400 seconds, then leave the field to commit it. Zero means no extra wait. Display checks and helper startup still take time. A blank or invalid entry shows an error and restores the previous value. Editing pauses new automatic sleep requests. Resizing the window or saving other preferences cannot commit a draft.
+
+Wall-clock changes do not affect elapsed time. A stopped or unreadable saver, session lock or disconnect, accepted suspend or resume, or a suspected resume following a long timer gap resets the countdown. Counting restarts on the next running sample. An unknown state cannot clear an existing hold after wake.
+
 ## Save and reuse a display configuration
+
+For a previously verified beta.2 configuration, check for reuse first. Follow these steps for a new configuration.
 
 1. Verify that the panel shows the AW3426DW and that you can reach its physical power button. Let Windows finish detecting all displays after a connection change.
 2. Run **Safety check**. Confirm that only the AW3426DW turns off and returns and that the other displays and window layout stay intact. Answer **Yes** only after observing all of these. The app saves the verified configuration once the test succeeds.
@@ -16,9 +24,24 @@ Open **Verified display configurations**. Select a row to see its target monitor
 - Enter a name and choose **Save name** to label the selected configuration.
 - **Delete selected configuration** removes one record. **Delete all** asks for confirmation before removing every record. Deleted configurations need a new safety check before they can be used for sleep.
 - The limit is 20 records. Remove an unused record before saving a new configuration when the list is full.
-- Older proof formats are imported for reference, with their saved names and dates where available. Run a new safety check to make an imported configuration usable. Older records lack the current verification details.
+- Proof formats older than v2 are imported for reference, with their saved names and dates where available. Run a new safety check to make an imported configuration usable. Older records lack the current verification details.
+
+### If a restored setup does not match
+
+1. Allow the display to settle. Following a change, AlienNap takes up to four closely spaced samples to check consistency. If Windows reports conflicting information, it pauses sleep and retries at longer intervals.
+2. A match still requires DDC confirmation. If the mismatch persists, select a saved row. Compare display count, desktop size, coordinates, color state, rounded Hz, rotation, scaling and connection route. Portrait desktop dimensions can be swapped relative to the source.
+3. Source and signal sizes and the fractional refresh and vertical sync rates are diagnostics. Missing details are left blank until a verified exact match allows a later snapshot, labeled with its origin and time. Diagnostics cannot authorize sleep. Use **Redetect / Refresh values** if needed. Inspect differences before deleting or retesting.
 
 ## Verification and known limitations
+
+### Beta.3 status
+
+- Earlier development builds passed five resolution round trips, rapid changes, PC resume and manual and automatic sleep/wake checks on hardware. The previous persistent mismatch did not recur. Its cause remains unknown.
+- On the earlier 531-check build, enabling Smart HDR on the monitor changed its EDID even in SDR. The comparison showed removal and addition on the same route and PowerNap paused. Windows HDR blocked brightness controls. SDR restored the controls and restoring Smart HDR to its original setting allowed reuse of the saved result. The DDC bus was not monitored directly. Receiver power cycling did not establish an actual display route change and restoration. That case remains unverified.
+- If the app exits, the independent helper retries transient pending-record reads a limited number of times. It cannot send a wake request without confirming the request. A Suspend arriving after an official Resume but before wake processing can leave recovery queued until another resume signal or timer gap.
+- If saver detection fails during automatic sleep, AlienNap prioritizes wake and holds off further sleep until it confirms the saver stopped. A stop or failed query during preparation restarts the delay. A timer gap of at least 15 seconds cancels pending automatic sleep and resets the delay. An unbound manual Wake expires after 15 seconds or when display detection is invalidated. If rejected or expired, retry once the target is available. Recorded recovery is independent of this limit.
+- An unreadable startup record blocks sleep. AlienNap retries on up to three eligible timer ticks. Resolve file contention and select Wake to retry. If the record disappears during retries, check the monitor physically and restart the app. If necessary, use the monitor power button. Clearing a damaged record also removes saved safety results.
+- The 531-check build was observed for 24 hours, about 12 h 32 min awake. The 574-check build was tested for cancellation before sleep and HDR brightness blocking. The 645-check build passed targeted hardware checks for saved configuration reuse, SDR brightness, manual wake during resolution changes, PC resume during the delay, automatic sleep/wake and helper recovery after forced app exit. Restart cleared the pending record. Timer reentry, record replacement and stale unbound requests were tested in software. The long run was not repeated.
 
 ### Confirmed on beta.2 hardware
 
@@ -38,7 +61,7 @@ All 366 self-tests passed on a byte-identical executable. The fixtures exercise 
 
 ### Beta.2 hardware scenarios still unverified
 
-- The precise display-change notification receipt time and topology changes immediately around the final DDC guard. The recorded receiver trial confirmed cancellation before Off during the request. See the [trial results and repeat procedure](hardware-race-tests.md).
+- The precise display-change notification receipt time and topology changes immediately around the final DDC guard. The recorded receiver trial confirmed cancellation before Off during the request. See the [trial results and repeat procedure](https://github.com/pinshooo/AlienNap/blob/main/docs/en/hardware-race-tests.md).
 - Disconnecting from the physical console and switching Windows users or sessions. Beta verification covers one standard user in a local console session. These transitions remain unverified.
 - Expired CLI sleep, dedicated external wake notification tests, mixed DPI, Windows notification rendering, screen sharing, DDPM/AWCC coexistence, other adapter and driver combinations, and dedicated extended stress testing.
 

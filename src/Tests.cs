@@ -141,11 +141,19 @@ static class Tests {
   using(var parent=LocalBoundary.OpenProductWaitHandle(pid)){
    if(parent==null)return 1;
    return TestGuardian.RunWatch(token,parent,20,20,
-    ()=>File.Exists(pendingPath)&&File.ReadAllText(pendingPath)=="expected",
+    ()=>{
+     try{return Store.MatchesPending(pendingPath,TestMonitorIdentity(),token);}
+     catch(IOException){
+      // The watch fixture can release its file lock as soon as the child saw it.
+      using(var readFailed=EventWaitHandle.OpenExisting("Local\\AlienNap-Test-"+token+"-completed"))
+       readFailed.Set();
+      throw;
+     }
+    },
     attempt=>{File.WriteAllText(markerPath,"recovered:"+attempt);return true;});
   }
  }
- static void Beta2StabilityTests(){
+ static void WatchGuardianProcessTests(){
   // 1. Unified watch guardian: parent crash recovery, normal disarm, cleared pending record, retries.
   string gToken=Guid.NewGuid().ToString("N");
   int attempts=0;
@@ -173,12 +181,12 @@ static class Tests {
   string workDir=Path.Combine(Path.GetTempPath(),"AlienNap-watch-test-"+Guid.NewGuid().ToString("N"));
   Directory.CreateDirectory(workDir);
   try{
-   foreach(string scenario in new[]{"kill","disarm","cleared"}){
+   foreach(string scenario in new[]{"kill","disarm","cleared","locked"}){
     string holdToken=Guid.NewGuid().ToString("N");
     string watchToken=Guid.NewGuid().ToString("N");
     string pending=Path.Combine(workDir,scenario+"-pending.txt");
     string marker=Path.Combine(workDir,scenario+"-marker.txt");
-    File.WriteAllText(pending,"expected");
+    Store.WritePending(pending,TestMonitorIdentity(),watchToken);
     using(var holdEvent=new EventWaitHandle(false,EventResetMode.ManualReset,"Local\\AlienNap-SelfTest-Hold-"+holdToken))
     using(var ready=new EventWaitHandle(false,EventResetMode.ManualReset,"Local\\AlienNap-Test-"+watchToken+"-ready"))
     using(var completed=new EventWaitHandle(false,EventResetMode.ManualReset,"Local\\AlienNap-Test-"+watchToken+"-completed"))
@@ -193,16 +201,22 @@ static class Tests {
       parentProc.WaitForExit(3000);
      }else{
       if(scenario=="cleared")File.Delete(pending);
-      parentProc.Kill();
-      parentProc.WaitForExit(3000);
+      using(var locked=scenario=="locked"?new FileStream(pending,FileMode.Open,FileAccess.Read,FileShare.None):null){
+       parentProc.Kill();
+       parentProc.WaitForExit(3000);
+       if(locked!=null)Assert(completed.WaitOne(3000),"Real watch guardian observes a sharing violation after parent termination");
+      }
       Assert(watchProc.WaitForExit(4000),"Real watch guardian finishes after parent exit: "+scenario);
-      if(scenario=="kill")Assert(watchProc.ExitCode==0&&File.Exists(marker)&&File.ReadAllText(marker)=="recovered:0","Real watch guardian recovers after parent process termination");
+      if(scenario=="kill"||scenario=="locked")Assert(watchProc.ExitCode==0&&File.Exists(marker)&&File.ReadAllText(marker)=="recovered:0","Real watch guardian recovers after parent process termination: "+scenario);
       else Assert(watchProc.ExitCode==2&&!File.Exists(marker),"Real watch guardian skips recovery when pending record was already cleared");
      }
     }
    }
   }finally{try{Directory.Delete(workDir,true);}catch{}}
 
+ }
+
+ static void Beta2StabilityTests(){
   // 2. Startup recovery arms post-wake re-sleep hold.
   Assert(RecoveryPolicy.ShouldHoldAfterWake(false,false,true),"Startup pending recovery arms re-sleep hold");
   Assert(RecoveryPolicy.ShouldHoldAfterWake(true,false,false)&&RecoveryPolicy.ShouldHoldAfterWake(false,true,false),"External and manual wake still arm re-sleep hold");
@@ -223,7 +237,7 @@ static class Tests {
    Worker.GuardWrite(true,0,()=>SleepCancellation.IsCanceled(second.Token));
    string fakeId="DISPLAY\\DELFAKE\\fixture|"+new string('A',64);
    Assert(FailsWith(()=>Client.Run("sleep",fakeId,0,4000,requestId:first.Token),DdcFailure.Canceled),"Client aborts canceled sleep before spawning worker");
-   using(var child=ChildRequest.Start("worker","sleep\n"+fakeId+"\n0\n0\nja\n"+first.Token,true,2200)){
+   using(var child=ChildRequest.Start("worker","sleep\n"+fakeId+"\n0\n0\nja\n"+first.Token+"\n"+new string('A',64),true,2200)){
     string raw=child.StandardOutput.ReadToEnd();
     Assert(child.WaitForExit(3000)&&child.ExitCode==1&&raw.Contains("Canceled"),"Real worker aborts canceled sleep without touching DDC");
    }
@@ -276,10 +290,14 @@ static class Tests {
   if(!signal.WaitOne(5000))throw new Exception(name);
  }
  static string TestMonitorIdentity(){return "DISPLAY\\DELFAKE\\fixture|"+new string('B',64);}
+ internal static DisplayModes FixtureMode(int x=0,int y=0,int width=1920,int height=1080){
+  return new DisplayModes{SourceX=x,SourceY=y,SourceWidth=width,SourceHeight=height,SignalWidth=width,SignalHeight=height,
+   RefreshN=60,RefreshD=1,SyncN=60,SyncD=1,ColorState="sdr"};
+ }
  static XElement ProfileMonitor(string id,bool target,int x,string gdi){
   return new XElement("monitor",new XAttribute("identity",id),new XAttribute("target",target),new XAttribute("gdi",gdi),
    new XAttribute("x",x),new XAttribute("y",0),new XAttribute("width",1920),new XAttribute("height",1080),new XAttribute("color","SDR · 60 Hz"),
-   new XAttribute("route",new string(target?'A':'C',64)),new XAttribute("rotation",1),new XAttribute("scaling",1));
+   new XAttribute("route",new string(target?'A':'C',64)),new XAttribute("rotation",1),new XAttribute("scaling",1),FixtureMode(x).Xml());
  }
  static void ProofProfileTests(){
   string target=TestMonitorIdentity(), secondary="DISPLAY\\ABCFAKE\\receiver|"+new string('C',64);
@@ -323,6 +341,7 @@ static class Tests {
 
   var moved=new XElement(b);
   moved.Elements("monitor").Last().SetAttributeValue("y",100);
+  moved.Elements("monitor").Last().Element("mode").SetAttributeValue("sourceY",100);
   Assert(profiles.Match(ProofConfiguration.Read(moved))==null&&!Worker.MatchesSleepConfiguration(moved,target,bConfig.Fingerprint),
    "Same EDIDs with a different layout do not match and cannot authorize Off");
   var replacement=new XElement(b);
@@ -346,6 +365,7 @@ static class Tests {
   for(int i=0;i<ProofProfiles.Limit;i++){
    var layout=new XElement(a);
    layout.Element("monitor").SetAttributeValue("x",i);
+   layout.Element("monitor").Element("mode").SetAttributeValue("sourceX",i);
    profiles.Confirm(ProofConfiguration.Read(layout),date,"");
   }
   Assert(profiles.Count==20&&!profiles.CanConfirm(bConfig)&&profiles.CanConfirm(aConfig)&&profiles.Match(aConfig)!=null,
@@ -399,8 +419,8 @@ static class Tests {
  static void ProofReviewFixTests(){
   var monitor=RouteFixture("DISPLAY1",true);
   var receiver=RouteFixture("DISPLAY2",false);
-  var output=new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,1,1,1,"SDR");
-  var hdmi=new DisplayRoute(receiver.Gdi,receiver.Id,"fixture-adapter",5,1,1,1,"SDR");
+  var output=new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,1,1,1,FixtureMode());
+  var hdmi=new DisplayRoute(receiver.Gdi,receiver.Id,"fixture-adapter",5,1,1,1,FixtureMode(1920));
   var one=new List<Monitor>{monitor};
   var two=new List<Monitor>{monitor,receiver};
   var onePath=new List<DisplayRoute>{output};
@@ -409,10 +429,10 @@ static class Tests {
   var b=ProofConfiguration.Read(RouteSnapshot(two,bothPaths));
   Assert(a!=null&&b!=null&&a.Target==b.Target,"Active path inventory pairs each valid monitor with its route");
   foreach(var changed in new[]{
-   new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,1,3,1,"SDR"),
-   new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,1,1,4,"SDR"),
-   new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,2,1,1,"SDR"),
-   new DisplayRoute(monitor.Gdi,monitor.Id,"other-adapter",10,1,1,1,"SDR")}){
+   new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,1,3,1,FixtureMode()),
+   new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,1,1,4,FixtureMode()),
+   new DisplayRoute(monitor.Gdi,monitor.Id,"fixture-adapter",10,2,1,1,FixtureMode()),
+   new DisplayRoute(monitor.Gdi,monitor.Id,"other-adapter",10,1,1,1,FixtureMode())}){
    var snapshot=RouteSnapshot(one,new List<DisplayRoute>{changed});
    Assert(ProofConfiguration.Read(snapshot)!=null&&!Worker.MatchesSleepConfiguration(snapshot,a.Target,a.Fingerprint),
     "Rotation, scaling, connector and adapter are part of the saved proof");
@@ -422,10 +442,10 @@ static class Tests {
   Assert(!Worker.MatchesSleepConfiguration(RouteSnapshot(one,onePath,false),a.Target,a.Fingerprint)&&
    !Worker.MatchesSleepConfiguration(RouteSnapshot(one,null),a.Target,a.Fingerprint),
    "Enumeration and active path query failures cannot authorize Off");
-  var unknown=new DisplayRoute(monitor.Gdi,null,"fixture-adapter",10,1,1,1,"SDR");
-  var wrong=new DisplayRoute(monitor.Gdi,receiver.Id,"fixture-adapter",10,1,1,1,"SDR");
-  var clone=new DisplayRoute(monitor.Gdi,receiver.Id,"fixture-adapter",5,1,1,1,"SDR");
-  var ambiguousOutput=new DisplayRoute(receiver.Gdi,receiver.Id,"fixture-adapter",10,1,1,1,"SDR");
+  var unknown=new DisplayRoute(monitor.Gdi,null,"fixture-adapter",10,1,1,1,FixtureMode());
+  var wrong=new DisplayRoute(monitor.Gdi,receiver.Id,"fixture-adapter",10,1,1,1,FixtureMode());
+  var clone=new DisplayRoute(monitor.Gdi,receiver.Id,"fixture-adapter",5,1,1,1,FixtureMode());
+  var ambiguousOutput=new DisplayRoute(receiver.Gdi,receiver.Id,"fixture-adapter",10,1,1,1,FixtureMode(1920));
   Assert(!Worker.MatchesSleepConfiguration(RouteSnapshot(one,new List<DisplayRoute>{unknown}),a.Target,a.Fingerprint)&&
    !Worker.MatchesSleepConfiguration(RouteSnapshot(one,new List<DisplayRoute>{wrong}),a.Target,a.Fingerprint)&&
    !Worker.MatchesSleepConfiguration(RouteSnapshot(two,new List<DisplayRoute>{output,clone}),a.Target,a.Fingerprint)&&
@@ -438,7 +458,7 @@ static class Tests {
   profiles.Confirm(b,date,"Amp on");
   var reconnected=RouteFixture("DISPLAY7",true);
   var resumed=ProofConfiguration.Read(RouteSnapshot(new List<Monitor>{reconnected},new List<DisplayRoute>{
-   new DisplayRoute(reconnected.Gdi,reconnected.Id,"FIXTURE-ADAPTER",10,1,1,1,"SDR")}));
+   new DisplayRoute(reconnected.Gdi,reconnected.Id,"FIXTURE-ADAPTER",10,1,1,1,FixtureMode())}));
   Assert(profiles.Match(a).Name=="Amp off"&&profiles.Match(b).Name=="Amp on"&&profiles.Match(resumed)==profiles.Match(a),
    "Amp off-on-off restores the saved layout despite a transient GDI name change or adapter path casing");
 
@@ -709,6 +729,79 @@ static class Tests {
    }finally{dispatch.Set();pipe.Dispose();listening.GetAwaiter().GetResult();}
   }
  }
+ static int WatchAfterExit(string token,Func<EventWaitHandle,bool> read,Func<int,bool> recover){
+  string prefix="Local\\AlienNap-Test-"+token+"-";
+  using(var ready=new EventWaitHandle(false,EventResetMode.ManualReset,prefix+"ready"))
+  using(var completed=new EventWaitHandle(false,EventResetMode.ManualReset,prefix+"completed"))
+  using(var aborted=new EventWaitHandle(false,EventResetMode.ManualReset,prefix+"aborted"))
+  using(var parentExited=new ManualResetEvent(true))
+   return TestGuardian.RunWatch(token,parentExited,0,5,()=>read(aborted),recover);
+ }
+ static void WatchRecordTests(){
+  string token=Guid.NewGuid().ToString("N"),identity=TestMonitorIdentity();
+  string path=Path.Combine(Path.GetTempPath(),"AlienNap-watch-read-"+token+".txt");
+  try{
+   foreach(string scenario in new[]{"recover","delete","replace","cancel","stale-at-write"}){
+    Store.WritePending(path,identity,token);
+    int reads=0,writes=0,attempts=0;
+    int result=WatchAfterExit(token,aborted=>{
+     if(++reads==1){
+      try{
+       using(var locked=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.None))
+        return Store.MatchesPending(path,identity,token);
+      }catch(IOException){
+       if(scenario=="delete")File.Delete(path);
+       if(scenario=="replace")Store.WritePending(path,identity,Guid.NewGuid().ToString("N"));
+       if(scenario=="cancel")aborted.Set();
+       throw;
+      }
+     }
+     return Store.MatchesPending(path,identity,token);
+    },attempt=>{
+     attempts++;
+     if(scenario=="stale-at-write")Store.WritePending(path,identity,Guid.NewGuid().ToString("N"));
+     try{
+      Worker.WithDdc(()=>{
+       Worker.RecoverRequest(path,identity,token,false,()=>true,()=>writes++,()=>{});
+       return 0;
+      },"DDC.Test."+token);
+      return true;
+     }catch(DdcException error){if(error.Failure!=DdcFailure.Canceled)throw;return false;}
+    });
+    if(scenario=="recover")
+     Assert(result==0&&reads==2&&attempts==1&&writes==1,"A transient sharing violation does not consume a wake attempt");
+    else
+     Assert(result==2&&writes==0&&attempts==(scenario=="stale-at-write"?1:0),"No stale wake after a read failure: "+scenario);
+    if(scenario=="cancel")Assert(reads==1,"Disarming interrupts record retries");
+   }
+   Store.WritePending(path,identity,token);
+   int denied=0,wakes=0;
+   int code=WatchAfterExit(token,aborted=>{denied++;throw new UnauthorizedAccessException();},attempt=>{wakes++;return true;});
+   Assert(code==1&&denied==4&&wakes==0&&Store.MatchesPending(path,identity,token),
+    "Persistent record denial exhausts the bounded reads without writing or clearing the record");
+   int probes=0;
+   var attempted=new List<int>();
+   code=WatchAfterExit(token,aborted=>{
+    probes++;
+    if(probes==2||probes==4)return Store.MatchesPending(path,identity,token);
+    throw new IOException("Temporary read error");
+   },attempt=>{attempted.Add(attempt);return false;});
+   Assert(code==1&&probes==6&&attempted.SequenceEqual(new[]{0,1})&&Store.MatchesPending(path,identity,token),
+    "Read retries are shared across failed wake attempts without consuming DDC attempts or deleting the record");
+   using(var release=new ManualResetEvent(false))
+   using(var finished=new ManualResetEvent(false)){
+    var elapsed=Stopwatch.StartNew();
+    try{
+     code=WatchAfterExit(token,aborted=>{
+      try{release.WaitOne(6000);return true;}
+      finally{finished.Set();}
+     },attempt=>{wakes++;return true;});
+     Assert(code==1&&elapsed.ElapsedMilliseconds<5000,"A blocked read cannot extend the guardian's record budget indefinitely");
+    }finally{release.Set();Assert(finished.WaitOne(2000),"The delayed read unwinds");}
+    Assert(wakes==0&&Store.MatchesPending(path,identity,token),"A late matching read cannot initiate recovery or clear the record");
+   }
+  }finally{File.Delete(path);File.Delete(path+".tmp");}
+ }
  static void ReviewBlockerTests(){
   string dir=Path.Combine(Path.GetTempPath(),"AlienNap-review-test-"+Guid.NewGuid().ToString("N"));
   Directory.CreateDirectory(dir);
@@ -821,7 +914,7 @@ static class Tests {
   Assert(ManualSaver.Covers(screen,screen)&&!ManualSaver.Covers(new System.Drawing.Rectangle(-800,100,600,400),screen),"Require a full-display window, including on a secondary monitor");
  }
  static void HealthAndProofTests(){
-  Assert(Store.Version=="1.4.0-beta.2","Version is read from the built EXE");
+  Assert(Store.Version=="1.4.0-beta.3","Version is read from the built EXE");
   var entry=HistoryEntry.Parse("2026-11-28T00:00:00.0000000+09:00 起動: AlienNap "+Store.Version+" · "+Store.Exe);
   Assert(entry!=null&&entry.Kind==HistoryKind.App&&entry.Description.Contains(Store.Exe),"Versioned startup log retains the exact executable path");
   Assert(NapPolicy.CompatibleProof(new XElement("settings")),"Legacy proof remains eligible after upgrading");
@@ -1164,8 +1257,84 @@ static class Tests {
   }finally{File.Delete(record+".tmp");File.Delete(record);}
   Assert(Store.ReadPending(record)==null,"Missing record needs no startup recovery");
  }
+ internal static XElement SampleDisplay(int width,int signal){
+  var row=ProfileMonitor(TestMonitorIdentity(),true,0,"DISPLAY1");
+  row.SetAttributeValue("width",width);
+  row.SetAttributeValue("height",1440);
+  row.SetAttributeValue("color","SDR · 279.96 Hz");
+  row.SetAttributeValue("scaling",width==signal?1:4);
+  var mode=FixtureMode(0,0,width,1440);
+  mode.SignalWidth=signal;
+  mode.RefreshN=mode.SyncN=279962;
+  mode.RefreshD=mode.SyncD=1000;
+  row.Element("mode").ReplaceWith(mode.Xml());
+  return new XElement("result",new XAttribute("pathsComplete",true),row);
+ }
+ static void DisplayPhaseTests(){
+  var mixed=new XElement("result",new XAttribute("pathsComplete",true),ProfileMonitor(TestMonitorIdentity(),true,0,"GDI"));
+  var row=mixed.Element("monitor");
+  row.SetAttributeValue("width",2560);
+  row.SetAttributeValue("height",1440);
+  row.Element("mode").Remove();
+  row.Add(new XElement("mode",new XAttribute("sourceWidth",3440),new XAttribute("sourceHeight",1440),
+   new XAttribute("sourceX",0),new XAttribute("sourceY",0)));
+  Assert(ProofConfiguration.Read(mixed)==null,"GDI 2560 and QDC 3440 cannot form a proof");
+  var retry=new DetectionRetry();
+  retry.ScheduleRetry(At(0),true);
+  retry.ScheduleNotification(At(4));
+  Assert(!retry.Take(At(5),true)&&retry.Take(At(7),true),"An older retry cannot consume the notification quiet period");
+  DisplayTests.Run(Assert);
+ }
+ static void RequestFormatTests(){
+  string path=Path.GetTempFileName(),target=TestMonitorIdentity(),token=Guid.NewGuid().ToString("N");
+  string prefix="recover\n"+target+"\n1\n0\nja";
+  int calls=0;
+  Func<string[],int,string,string,int> sink=(cmd,deadline,id,proof)=>{calls++;return 712;};
+  try{
+   foreach(var bad in new[]{""," "+token,token+" ",token+"\n","\n"+token,token+"\r\n","\t"+token,token.Substring(1),token+"0","x"+token.Substring(1)}){
+    File.WriteAllText(path,target+"\n"+bad);
+    string id;
+    Assert(Store.ReadPending(path,out id)==""&&id==null,"Reject malformed pending ID, length "+bad.Length);
+    bool blocked=false;
+    try{Client.WorkerPayload("recover",target,1,0,bad,null);}catch(ArgumentException){blocked=true;}
+    Assert(blocked&&Entry.DispatchWorker((prefix+"\n"+bad).Split('\n'),sink)==(int)ControlResult.Invalid&&calls==0,
+     "Sender and worker reject malformed ID without dispatch");
+   }
+   foreach(string malformed in new[]{prefix,prefix+"\n"+token+"\nproof","wake\n"+target+"\n0\n0\nja","sleep\n"+target+"\n0\n0\nja\n"+token,
+      "status\n"+target+"\n0\n0\nja\n","recover-explicit\n"+target+"\n0\n0\nja\n"+token,"unknown\n\n0\n0\nja"})
+    Assert(Entry.DispatchWorker(malformed.Split('\n'),sink)==(int)ControlResult.Invalid&&calls==0,"Reject wrong IPC arity or command");
+   Assert(Entry.ValidGuardianFields(new[]{target,token,"ja"})&&Entry.ValidGuardianFields(new[]{target,token,"ja","watch"})&&
+    !Entry.ValidGuardianFields(new[]{target,token,"ja","other"})&&!Entry.ValidGuardianFields(new[]{target,token+" ","ja"})&&
+    !Entry.ValidGuardianFields(new[]{target,token,"ja","watch","extra"}),"Guardian commands require exact framing");
+   foreach(string op in new[]{"scan","status","brightness","brightness-read","capabilities","sleep","wake","recover","recover-legacy","wake-legacy","recover-explicit"}){
+    string id=op=="sleep"||op=="wake"||op=="recover"?token.ToUpperInvariant():null;
+    string proof=op=="sleep"?new string('B',64):null;
+    var fields=Client.WorkerPayload(op,op=="scan"?"":target,1,0,id,proof).Split('\n');
+    Assert(Entry.DispatchWorker(fields,(cmd,deadline,actual,hash)=>cmd[1]==op.Replace("-legacy","")&&actual==id&&hash==proof?712:0)==712,
+     "Round trip preserves worker command and request ID: "+op);
+   }
+   bool injected=false;
+   try{Client.WorkerPayload("recover",target+"\n0",0,0,null,null);}catch(ArgumentException){injected=true;}
+   Assert(injected,"Identity delimiters cannot replace a missing ID");
+   Store.WritePending(path,target);
+   string legacy;
+   Assert(Store.ReadPending(path,out legacy)==target&&legacy==null,"Identity-only legacy record remains valid");
+   Store.WritePending(path,target,token);
+   Assert(FailsWith(()=>Worker.RecoverRequest(path,target,legacy,false,()=>true,()=>calls++,()=>{}),DdcFailure.Canceled)&&calls==0,
+    "Legacy recovery cannot claim a replacement record");
+  }finally{File.Delete(path);}
+ }
  public static int Run(){try{
   UiLanguage.Select("ja");
+  RequestFormatTests();
+  Panel.ReviewTransitions(TestMonitorIdentity(),Assert);
+  Panel.FinalTransitionTests(TestMonitorIdentity(),Assert);
+  Panel.DelayTransitionTests(Assert);
+  DisplayPhaseTests();
+  WatchRecordTests();
+  WatchGuardianProcessTests();
+  Panel.ResumeTransitionTests(TestMonitorIdentity(),Assert);
+  Panel.SaverTransitionTests(TestMonitorIdentity(),Assert);
   Assert(Marshal.SizeOf(typeof(Native.Info))==104,"MONITORINFOEX layout");
   Assert(Marshal.SizeOf(typeof(Native.Device))==840,"DISPLAY_DEVICE layout");
   Assert(Marshal.SizeOf(typeof(Native.Physical))==264,"Physical monitor x64 layout");
@@ -1216,10 +1385,316 @@ static class Tests {
   PublicationTests();
   Beta2StabilityTests();
   ReviewBlockerTests();
-  File.WriteAllText(Path.Combine(Path.GetDirectoryName(Store.Exe),"selftest.txt"),"PASS: "+checks+" checks (241 prior checks plus beta.2 stability regressions).\r\nNo monitor writes performed.");return 0;
+  File.WriteAllText(Path.Combine(Path.GetDirectoryName(Store.Exe),"selftest.txt"),"PASS: "+checks+" checks ("+Store.Version+").\r\nNo monitor writes performed.");return 0;
  }catch(Exception e){
   try{File.WriteAllText(Path.Combine(Path.GetDirectoryName(Store.Exe),"selftest.txt"),"FAIL: "+e);}catch(IOException){}
   return 1;
  }}
+}
+
+// Exercise the dispatcher's actual transitions on an unshown preview panel.
+// Stop at the recovery queue: no Loaded event, device calls or user files.
+sealed partial class Panel {
+ internal static void ReviewTransitions(string target,Action<bool,string> check){
+  var full=Tests.SampleDisplay(3440,3440);
+  var other=new XElement(full);
+  string replacement=target.Replace("fixture","replacement");
+  other.Element("monitor").SetAttributeValue("identity",replacement);
+  foreach(bool changed in new[]{false,true}){
+   var p=new Panel(false,true);
+   var result=p.RefreshCore(false,false,null,null,(op,id)=>{
+    check(op=="scan"&&p.Wake().Result==ControlResult.Pending,"Wake while first scan is outstanding");
+    p.InvalidateDisplay();
+    return Task.FromResult(full);
+   },ms=>Task.FromResult(0)).GetAwaiter().GetResult();
+   check(result==ControlResult.Rejected&&!p.wakeAfterDetection&&!p.RequestDetectedWake(changed?other:full)&&!p.recovery.Pending,
+    "An unbound Wake cannot survive display invalidation, replacement="+changed);
+   p.RefreshCore(false,false,null,null,(op,id)=>{
+    p.Wake().GetAwaiter().GetResult();
+    p.Wake().GetAwaiter().GetResult();
+    return Task.FromResult(other);
+   },ms=>Task.FromResult(0)).GetAwaiter().GetResult();
+   check(p.recovery.Pending&&p.recovery.Target==replacement&&!p.RequestDetectedWake(other),"A new request can bind once in the new generation");
+  }
+  var bound=new Panel(false,true){detectingTarget=target};
+  bound.QueueWake(false,true);
+  bound.InvalidateDisplay();
+  check(bound.RequestDetectedWake(full)&&bound.recovery.Target==target,"Bound request can follow the same display");
+  var recorded=new Panel(false,true){sleeping=true,sleepIdentity=target};
+  recorded.QueueWake(true);
+  recorded.InvalidateDisplay();
+  recorded.ExpireDetectionWake(TimeSpan.FromDays(1));
+  check(recorded.recovery.Target==target&&recorded.recovery.Pending,"Recorded recovery has no detection deadline");
+
+  foreach(string stage in new[]{"scan","guardian","worker"})
+  foreach(bool formal in new[]{false,true})
+  using(var cancel=new SleepCancellation()){
+   var p=new Panel(false,true){verified=true,desiredNap=true,ticking=true,lastTick=TimeSpan.Zero,
+    saverSince=TimeSpan.Zero,activeSleep=cancel,activeSleepAutomatic=true,sleeping=stage=="worker",sleepIdentity=target};
+   bool gap;
+   Action interrupt=()=>{
+    check(!p.BeginTick(TimeSpan.FromMilliseconds(14999),out gap)&&!cancel.Canceled&&p.saverSince.HasValue,"Below gap threshold: "+stage);
+    check(!p.BeginTick(TimeSpan.FromMilliseconds(29999),out gap)&&cancel.Canceled&&SleepCancellation.IsCanceled(cancel.Token)
+     &&!p.saverSince.HasValue&&p.deferredGap,"Reentrant gap signals active Off immediately: "+stage);
+   };
+   if(stage=="guardian"){
+    var ready=new TaskCompletionSource<bool>();
+    p.WatchAutoSleep(ready.Task,cancel,()=>{interrupt();ready.SetResult(true);return SaverState.Running;}).GetAwaiter().GetResult();
+   }else{
+    var reply=new TaskCompletionSource<XElement>();
+    p.WatchAutoSleep(reply.Task,cancel,()=>{interrupt();reply.SetResult(stage=="scan"?full:new XElement("result"));return SaverState.Running;}).GetAwaiter().GetResult();
+   }
+   if(stage=="worker"){
+    string path=System.IO.Path.GetTempFileName();
+    try{
+     Store.WritePending(path,target,cancel.Token);
+     bool sent=false;
+     try{Worker.SendSleep(path,target,cancel.Token,0,()=>true,()=>sent=true);}catch(DdcException e){if(e.Failure!=DdcFailure.Canceled)throw;}
+     check(!sent&&Store.MatchesPending(path,target,cancel.Token),"Cancellation reaches final write guard and preserves record");
+    }finally{File.Delete(path);}
+   }
+   if(formal)p.ApplyPowerSignal(false,TimeSpan.FromSeconds(30),false);
+   p.ticking=false;
+   check(p.BeginTick(TimeSpan.FromSeconds(31),out gap)&&gap!=formal,"Deferred gap consumed once or covered by Resume: "+stage);
+  }
+  using(var manual=new SleepCancellation()){
+   var p=new Panel(false,true){activeSleep=manual,lastTick=TimeSpan.Zero,ticking=true,desiredNap=true,verified=true};
+   bool gap;
+   p.BeginTick(TimeSpan.FromSeconds(15),out gap);
+   p.saverSince=TimeSpan.Zero;
+   p.config.SetAttributeValue("delay",0);
+   check(!manual.Canceled&&!p.ShouldAutoSleep(SaverState.Running,false,TimeSpan.FromSeconds(16)),"Deferred gap blocks even zero-delay automatic Off but preserves manual Off");
+  }
+ }
+ internal static void FinalTransitionTests(string target,Action<bool,string> check){
+  foreach(var stop in new[]{SaverState.Unknown,SaverState.Stopped})
+  foreach(int seconds in new[]{0,60,86400}){
+   var p=new Panel(false,true){verified=true,desiredNap=true,holdUntilSaverStops=true};
+   p.config.SetAttributeValue("delay",seconds);
+   p.ObserveSaver(SaverState.Running,TimeSpan.Zero);
+   using(var cancel=new SleepCancellation()){
+    var operation=new TaskCompletionSource<bool>();
+    var watch=p.WatchAutoSleep(operation.Task,cancel,()=>stop);
+    operation.SetResult(true);
+    check(watch.Result&&cancel.Canceled&&p.holdUntilSaverStops&&!p.saverSince.HasValue,
+     "Preparation cancels without releasing hold: "+stop+" "+seconds);
+   }
+   p.holdUntilSaverStops=false;
+   var restart=TimeSpan.FromSeconds(seconds+1);
+   bool hold=p.ObserveSaver(SaverState.Running,restart);
+   check(p.ShouldAutoSleep(SaverState.Running,hold,restart)==(seconds==0)&&
+    p.ShouldAutoSleep(SaverState.Running,hold,restart+TimeSpan.FromSeconds(seconds)),"Fresh delay after a missed transition");
+   check(!p.StillAutomatic(stop)&&!p.saverSince.HasValue,"Final pre-record check also resets the clock");
+  }
+  var tick=new Panel(false,true){lastTick=TimeSpan.Zero,ticking=true,saverSince=TimeSpan.Zero};
+  bool gap;
+  check(!tick.BeginTick(TimeSpan.FromSeconds(15),out gap)&&!tick.BeginTick(TimeSpan.FromSeconds(16),out gap),"Reentry is blocked");
+  tick.ticking=false;
+  check(tick.BeginTick(TimeSpan.FromSeconds(17),out gap)&&gap&&tick.ApplyPowerSignal(false,TimeSpan.FromSeconds(17),true)
+   &&!tick.saverSince.HasValue&&!tick.resumeWakePending,"One retained gap resets the delay without forcing On");
+  check(tick.BeginTick(TimeSpan.FromSeconds(18),out gap)&&!gap,"Gap delivered once");
+  tick.ticking=true;
+  tick.BeginTick(TimeSpan.FromSeconds(40),out gap);
+  tick.ApplyPowerSignal(false,TimeSpan.FromSeconds(41),false);
+  tick.ticking=false;
+  check(tick.BeginTick(TimeSpan.FromSeconds(47),out gap)&&!gap,"Formal resume covers deferred recheck");
+  var path=System.IO.Path.Combine(System.IO.Path.GetTempPath(),"AlienNap-record-"+Guid.NewGuid().ToString("N"));
+  string token=Guid.NewGuid().ToString("N"),other=Guid.NewGuid().ToString("N");
+  try{
+   File.WriteAllText(path,target+"\n"+token);
+   var startup=new Panel(false,true);
+   var manual=new Panel(false,true);
+   var missing=new Panel(false,true);
+   var reset=new Panel(false,true);
+   using(File.Open(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None)){
+    startup.ReadStartupRecord(path,true);
+    manual.ReadStartupRecord(path,true);
+    reset.ReadStartupRecord(path,true);
+    missing.ReadStartupRecord(path,true);
+    check(startup.sleeping&&startup.startupPending&&!startup.recovery.Pending&&startup.unreadableRecord
+     &&!startup.recoveryNotice.Contains(path),"Startup sharing violation holds Off without logging the path");
+    startup.RetryStartupRecord(path);
+    for(int i=0;i<4;i++)manual.RetryStartupRecord(path);
+    check(!manual.recovery.Pending&&manual.startupReadsLeft==0&&!manual.ResetMatches(path),"Bounded retries and no reset under contention");
+   }
+   reset.ResetPending().GetAwaiter().GetResult();
+   check(reset.recovery.Target==target&&reset.pendingRequestId==token&&reset.sleeping&&File.Exists(path),"Reset after contention queues recovery instead of deleting data");
+   startup.RetryStartupRecord(path);
+   check(startup.recovery.Target==target&&startup.pendingRequestId==token&&startup.startupReadsLeft==0,"Recover original startup request after unlock");
+   manual.RetryStartupRecord(path);
+   check(!manual.recovery.Pending,"No permanent polling after retry budget");
+   manual.busy=true; // hold at queue, never invoke DDC
+   check(manual.Wake().Result==ControlResult.Pending&&manual.recovery.Target==target&&manual.pendingRequestId==token,"Manual Wake rereads after retry exhaustion");
+   File.WriteAllText(path,target+"\n"+other);
+   bool sent=false;
+   try{Worker.WithCurrentRequest(path,target,startup.pendingRequestId,()=>sent=true);}catch(DdcException e){if(e.Failure!=DdcFailure.Canceled)throw;}
+   check(!sent&&!startup.ResetMatches(path)&&!startup.ReadStartupRecord(path,false)&&startup.pendingRequestId==token,"Replacement cannot inherit old recovery or reset");
+   File.Delete(path);
+   missing.RetryStartupRecord(path);
+   check(missing.sleeping&&!missing.recovery.Pending&&!missing.ResetMatches(path),"Missing during retry never falls back to the connected device");
+   File.WriteAllText(path,target+"\nbroken");
+   var broken=new Panel(false,true);
+   broken.ReadStartupRecord(path,true);
+   check(broken.sleeping&&!broken.unreadableRecord&&broken.startupReadsLeft==0&&!broken.recovery.Pending&&broken.ResetMatches(path),"Damaged record remains blocked for explicit reset");
+   File.WriteAllText(path,target);
+   var legacy=new Panel(false,true);
+   check(legacy.ReadStartupRecord(path,true)&&legacy.pendingRequestId==null&&legacy.sleepIdentity==target,"Legacy startup record remains supported");
+  }finally{File.Delete(path);}
+ }
+ internal static void DelayTransitionTests(Action<bool,string> check){
+  var p=new Panel(false,true){desiredNap=true,verified=true};
+  Action blur=()=>p.delay.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.UIElement.LostFocusEvent));
+  Func<int,SaverState,bool> sample=(ms,state)=>{
+   var now=TimeSpan.FromMilliseconds(ms);
+   return p.ShouldAutoSleep(state,p.ObserveSaver(state,now),now);
+  };
+  Func<int,bool> running=ms=>sample(ms,SaverState.Running);
+  p.delay.Text="60";blur();
+  check(p.SavedDelayText=="60"&&!running(0),"Start a saved one-minute wait");
+  // Synthetic elapsed time only. No machine clock changes or actual waits.
+  check(!running(59999)&&running(60000),"Use elapsed time through the precise delay boundary");
+  check(!sample(61000,SaverState.Stopped)&&!running(62000)&&!running(121999),"A stopped saver resets the wait");
+  check(!sample(122000,SaverState.Unknown)&&!running(123000)&&running(183000),"Unknown also restarts a full wait");
+  p.ApplyPowerSignal(true,TimeSpan.FromSeconds(184),false);
+  check(!running(185000),"Suspend discards the countdown");
+  p.ApplyPowerSignal(false,TimeSpan.FromHours(6),false);
+  check(!running(21600000)&&!running(21659999)&&running(21660000),"Suspend time cannot satisfy a delay");
+  p.ApplyPowerSignal(false,TimeSpan.FromSeconds(21661),true);
+  check(!running(21661000)&&!p.recovery.Pending,"A suspected gap restarts the wait without Wake");
+  p.ApplyPowerSignal(false,TimeSpan.FromSeconds(21662),false);
+  check(!running(21662000)&&!running(21721999)&&running(21722000),"Official resume after a gap restarts the wait");
+  p.holdUntilSaverStops=true;
+  p.ApplyPowerSignal(false,TimeSpan.FromSeconds(21723),false);
+  check(!running(21723000)&&!running(21783000)&&p.holdUntilSaverStops,"Restarting a delay preserves the wake hold");
+  sample(21784000,SaverState.Stopped);
+  foreach(var invalid in new[]{""," ","-1","86401","2147483648","1.5","abc"}){
+   p.delay.Text=invalid;
+   p.Save();
+   check(p.SavedDelayText=="60"&&p.delay.Text==invalid&&!running(21785000),"Resize while editing ["+invalid+"]");
+   blur();
+   check(p.SavedDelayText=="60"&&p.delay.Text=="60"&&p.delayError.Text.Contains("変更されていません"),
+    "Blur preserves previous delay for ["+invalid+"]");
+  }
+  try{
+   UiLanguage.Select("en");
+   p.delay.Text="wrong";blur();
+   check(p.delayError.Text.Contains("has not changed"),"Explain delay error in English");
+  }finally{UiLanguage.Select("ja");}
+  p.delay.Text="86400";blur();
+  check(p.SavedDelayText=="86400"&&!running(22000000)&&running(108400000),"Inclusive maximum of 24 hours");
+  p.delay.Text="0";p.Save();
+  check(!running(108401000)&&p.SavedDelayText=="86400","Unfinished zero draft cannot shorten the delay");
+  blur();
+  check(p.SavedDelayText=="0"&&running(108402000)&&p.delayError.Text=="","Explicit zero is valid");
+  p.delay.Text="";blur();
+  check(p.SavedDelayText=="0"&&p.delay.Text=="0","Preserve a previously saved zero");
+  using(var pending=new SleepCancellation()){
+   p.activeSleep=pending;p.activeSleepAutomatic=true;
+   p.delay.Text="45";
+   check(pending.Canceled&&!p.saverSince.HasValue,"Editing cancels pending automatic Off");
+   p.activeSleep=null;p.activeSleepAutomatic=false;
+  }
+  blur();
+  check(p.SavedDelayText=="45"&&!running(108403000),"New delay starts with a new observation");
+  p.config.SetAttributeValue("delay","bad");
+  p.Save();
+  check(p.SavedDelayText=="bad"&&!running(108500000),"Never coerce a damaged setting to zero");
+ }
+ internal static void SaverTransitionTests(string target,Action<bool,string> check){
+  var panel=new Panel(false,true){verified=true,desiredNap=true,sleepIdentity=target};
+  int seconds=0;
+  Func<SaverState,bool> step=state=>{
+   var now=TimeSpan.FromSeconds(seconds++);
+   bool keepOn=panel.ObserveSaver(state,now);
+   panel.QueueRequiredWake(state);
+   return panel.ShouldAutoSleep(state,keepOn,now);
+  };
+  check(!step(SaverState.Unknown)&&!step(SaverState.Stopped)&&step(SaverState.Running),
+   "Only a running saver permits automatic Off at zero delay");
+  panel.sleeping=panel.owned=true;
+  check(!step(SaverState.Unknown)&&panel.recovery.Pending&&panel.recovery.Target==target,
+   "Losing the saver signal while automatically off prioritizes recovery of the recorded target");
+  panel.recovery.Clear();
+  panel.sleeping=panel.owned=false;
+  seconds+=30;
+  check(!step(SaverState.Running)&&!step(SaverState.Unknown)&&!step(SaverState.Running),
+   "An unknown-triggered wake holds Off for the rest of the same saver");
+  check(!step(SaverState.Stopped)&&step(SaverState.Running),"A confirmed stop allows the following saver to sleep");
+
+  panel.sleepFailedThisSaver=true;
+  check(!step(SaverState.Unknown)&&panel.sleepFailedThisSaver&&!step(SaverState.Running),
+   "Unknown cannot clear a failed automatic Off");
+  check(!step(SaverState.Stopped)&&!panel.sleepFailedThisSaver&&step(SaverState.Running),
+   "The next saver can retry a failed Off after a confirmed stop");
+  panel.sleeping=true;
+  check(!step(SaverState.Unknown)&&!panel.recovery.Pending,"An unknown saver does not wake a manual Off");
+  panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(seconds),false);
+  check(!step(SaverState.Unknown)&&panel.recovery.Pending,"A real PC resume wakes even with an unknown saver");
+  panel.recovery.Clear();
+  panel.sleeping=false;
+  check(!step(SaverState.Running),"Unknown during PC resume cannot release the resume hold");
+  panel.manualWakeHold.Begin(TimeSpan.FromSeconds(seconds));
+  check(!step(SaverState.Stopped)&&!step(SaverState.Running),"A known stop still respects the manual wake grace period");
+  seconds+=11;
+  check(step(SaverState.Running),"A new saver becomes eligible after the manual grace period");
+  panel.manualWakeHold.Begin(TimeSpan.FromSeconds(seconds));
+  seconds+=20;
+  check(!step(SaverState.Unknown)&&!step(SaverState.Running),"An unknown saver cannot release an expired manual hold");
+ }
+
+ internal static void ResumeTransitionTests(string target,Action<bool,string> check){
+  foreach(bool automatic in new[]{false,true}){
+   string mode=automatic?"automatic":"manual";
+   var panel=new Panel(false,true){sleeping=true,owned=automatic,sleepIdentity=target};
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(16),true);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(!panel.recovery.Pending&&!panel.holdUntilSaverStops,"A timer gap alone does not wake "+mode+" Off");
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(17),false);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(panel.recovery.Target==target&&panel.recovery.Pending&&panel.holdUntilSaverStops,
+    "Official resume after a gap recovers "+mode+" Off even without Suspend");
+   panel.recovery.Clear();
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(18),false);
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(19),true);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(!panel.recovery.Pending,"Duplicate official and inferred notifications do not repeat "+mode+" Wake");
+
+   check(panel.ApplyPowerSignal(true,TimeSpan.FromSeconds(19),false)&&
+    !panel.ApplyPowerSignal(true,TimeSpan.FromSeconds(19),false),"A new Suspend is accepted once for "+mode+" Off");
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(20),true);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(panel.recovery.Pending&&!panel.suspended,"Suspend followed only by a timer gap recovers "+mode+" Off");
+   panel.recovery.Clear();
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(21),false);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(!panel.recovery.Pending,"Official resume after a Suspend-backed inference is already covered for "+mode);
+
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(30),false);
+   panel.recoveryRunning=true;
+   panel.QueueRequiredWake(SaverState.Running);
+   check(panel.resumeWakePending&&!panel.recovery.Pending,"An in-flight attempt defers resume processing for "+mode);
+   panel.recoveryRunning=false;
+   panel.QueueRequiredWake(SaverState.Running);
+   check(panel.recovery.Pending&&!panel.resumeWakePending,"Deferred resume queues once for "+mode);
+   panel.recovery.Clear();
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(31),true);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(!panel.recovery.Pending,"A later timer gap cannot duplicate an official resume for "+mode);
+
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(40),false);
+   panel.ApplyPowerSignal(true,TimeSpan.FromSeconds(41),false);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(!panel.recovery.Pending&&panel.suspended,"A Suspend arriving before dispatch defers "+mode+" Wake");
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(42),false);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(panel.recovery.Pending&&!panel.suspended,"A new cycle within the duplicate window still queues "+mode+" Wake");
+   panel.recovery.Clear();
+   panel.sleeping=panel.owned=false;
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(60),true);
+   panel.ApplyPowerSignal(false,TimeSpan.FromSeconds(61),false);
+   panel.QueueRequiredWake(SaverState.Running);
+   check(!panel.recovery.Pending&&!panel.wakeAfterDetection,"Resume promotion with the screen already on needs no Wake");
+  }
+ }
 }
 }

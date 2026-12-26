@@ -5,5 +5,5 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyProduct("AlienNap")]
 [assembly: AssemblyVersion("1.4.0.0")]
 [assembly: AssemblyFileVersion("1.4.0.0")]
-[assembly: AssemblyInformationalVersion("1.4.0-beta.2")]
+[assembly: AssemblyInformationalVersion("1.4.0-beta.3")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

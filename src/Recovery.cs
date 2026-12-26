@@ -132,7 +132,9 @@ namespace AlienNap {
    failures=Math.Min(failures+1,BackoffSeconds.Length-1);
   }
   public bool Take(TimeSpan now, bool enabled) {
-   if ((notification.HasValue&&now>=notification.Value)||(enabled&&retry.HasValue&&now>=retry.Value)) {
+   // An older backoff must never consume a newer display quiet period.
+   if(notification.HasValue&&now<notification.Value)return false;
+   if (notification.HasValue||(enabled&&retry.HasValue&&now>=retry.Value)) {
     notification=retry=null;
     return true;
    }
@@ -176,13 +178,19 @@ namespace AlienNap {
  sealed class PowerSignals {
   TimeSpan? lastResume;
   public bool Suspended { get; private set; }
+  public bool ResumeConfirmed { get; private set; }
   public bool Suspend(){
    if(Suspended)return false;
    Suspended=true;
+   ResumeConfirmed=false;
    return true;
   }
-  public bool Resume(TimeSpan now){
-   if(!Suspended&&lastResume.HasValue&&now-lastResume.Value<TimeSpan.FromSeconds(5))return false;
+  public bool Resume(TimeSpan now,bool inferred=false){
+   // A gap without Suspend is only a recheck. A real Resume can upgrade it
+   // within the duplicate window, even when Windows omitted Suspend.
+   if(!Suspended&&lastResume.HasValue&&now-lastResume.Value<TimeSpan.FromSeconds(5)
+      &&(inferred||ResumeConfirmed))return false;
+   ResumeConfirmed=Suspended||!inferred;
    Suspended=false;
    lastResume=now;
    return true;

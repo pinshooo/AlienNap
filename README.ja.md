@@ -1,4 +1,6 @@
-# AlienNap 1.4.0-beta.2
+# AlienNap 1.4.0-beta.3
+
+実際に入手したファイル名に合わせてください。別フォルダーへ移行するときは[自動起動とStream Deckの更新手順](docs/ja/upgrade-rollback.md)を確認してください。beta.3はWindowsの表示情報が整ってから保存済み構成を再照合します。
 
 <img src="assets/AlienNap.png" width="96" height="96" alt="AlienNapのアイコン">
 
@@ -13,7 +15,7 @@ AlienNapは **Windows 11 x64でAlienware AW3426DWを使うための無料のポ�
 [Releasesページ](https://github.com/pinshooo/AlienNap/releases)にあるWindows 11 x64用のZIPと `.zip.sha256` を使用します。展開前に、PowerShellで求めたSHA-256をチェックサムファイルの先頭にある値と照合します。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AlienNap-1.4.0-beta.2-Windows11-x64.zip
+Get-FileHash -Algorithm SHA256 .\AlienNap-1.4.0-beta.3-Windows11-x64.zip
 ```
 
 信頼できるフォルダーに `AlienNap.exe` と `AlienNap.exe.config` を並べて起動します。
@@ -39,7 +41,9 @@ Get-FileHash -Algorithm SHA256 .\AlienNap-1.4.0-beta.2-Windows11-x64.zip
 
 安全確認済みの表示構成を最大20件保存できます。たとえばAVアンプの電源が入っている状態と切れている状態で、それぞれ一度安全確認を行います。保存済みの構成に戻ると、接続の安定を待って機器ID・EDID・表示経路・配置・回転・スケーリングを照合します。未登録の構成では安全確認が必要です。表示情報が不明・不完全な間は消灯を保留します。
 
-「安全確認済みの構成」で、構成名、対象モニター、接続台数、確認日時、一致状態を確認できます。名称変更と個別削除、確認付きの一括削除に対応します。旧設定から移行した構成は、現行の配置・経路情報が欠けているため再確認が必要です。[操作ガイド](docs/ja/operation.md)を参照してください。
+beta.2で確認済みの構成は、照合条件が一致すれば再登録せずに使えます。元の解像度に戻しても不一致が続くときは、削除や再テストの前に「安全確認済みの構成」で保存値と現在値を比較してください。表示情報を取得できない間や、異なるAPIの情報が矛盾する間は新規消灯を保留します。
+
+「安全確認済みの構成」で、構成名、対象モニター、接続台数、確認日時、一致状態を確認できます。名称変更と個別削除、確認付きの一括削除に対応します。beta.1以前から移行した情報不足の構成は、現行の配置・経路情報が欠けているため再確認が必要です。[操作ガイド](docs/ja/operation.md)を参照してください。
 
 ## Stream DeckとCLI
 
@@ -47,7 +51,7 @@ Get-FileHash -Algorithm SHA256 .\AlienNap-1.4.0-beta.2-Windows11-x64.zip
 
 ## トラブルシューティングとアンインストール
 
-- 1.3.0またはbeta.1から切り替える場合は、[移行・復元ガイド](docs/ja/upgrade-rollback.md)を確認してください。
+- 1.3.0、beta.1、beta.2から切り替える場合は、[移行・復元ガイド](docs/ja/upgrade-rollback.md)を確認してください。
 - 輝度が取れないときは、電源On、DDC/CI、SDRを確認して「再検出 / 現在値を更新」を選びます。HDR時と色状態不明時は輝度の書き込みを停止します。
 - 復帰や安全確認テストで困った場合は[トラブルシューティング](docs/ja/troubleshooting.md)を参照してください。
 - 削除時は電源Onと未復帰記録の解消を確認し、自動起動をオンにしていた場合は解除して、トレイから終了します。展開先を削除し、利用者データの保存や削除は別途行います。
@@ -56,11 +60,12 @@ Get-FileHash -Algorithm SHA256 .\AlienNap-1.4.0-beta.2-Windows11-x64.zip
 
 アプリによる外部通信、テレメトリ、自動更新はありません。CLIは同一ユーザー・対話セッションのローカルパイプを使用します。設定とログは `%LOCALAPPDATA%\AlienNap` に保存します。旧版のログと設定には実行パスや機器識別子が残っている場合があります。共有時は [SECURITY.md](SECURITY.md) の手順に従ってください。
 
+- **beta.3**　モニター書き込みなしで自己テスト645件に合格しました。操作ガイドでは修正候補の実機再検証と修正前の531件合格版の長時間測定を区別しています。追加待機は0〜86400秒で、時計の調整に左右されません。不正な入力は保存しません。診断用の `display-details.xml` は機器を区別できる値を含むため公開しないでください。[検証範囲と制限](docs/ja/operation.md#検証範囲と既知の制限)も確認してください。
 - **beta.2の実機検証**　メンテナーのAW3426DW環境で、約2日間の普段使い、安全確認テスト、本体・ヘルパーの強制終了時の復帰、AVアンプ切り替えとPC再起動後の構成再利用、CLIのSleep・Wake競合を確認しました。約90秒間の通常ロック中に新規消灯はありませんでした。消灯要求中のロックによる拒否と、アンプ切り替え試行中の送信前取消・復帰も確認しました。構成変更通知の正確な受信時刻は未確認です。[実機検証結果](docs/ja/operation.md#検証範囲と既知の制限)
-- **消灯後のAVアンプ切り替え**　消灯を維持し、スクリーンセーバー終了後に電源Onと輝度30%を確認しました。仕様に沿った正常動作です。
+- **beta.2の消灯後のAVアンプ切り替え**　消灯を維持し、スクリーンセーバー終了後に電源Onと輝度30%を確認しました。仕様に沿った正常動作です。
 - **beta.1の実機検証**　日英UI、Stream Deck連携、自動消灯・復帰を確認済みです。
 - **beta.2の自己テスト**　実機使用版と同一のEXEで全366件が通過しました。モニターへの書き込みは行いません。[未確認項目と既知の制限](docs/ja/operation.md#検証範囲と既知の制限)を参照してください。
 
 ## ビルドとライセンス
 
-Windows 11 x64と.NET Framework 4.8以降で `scripts/build.ps1` を実行します。生成先で `AlienNap.exe --selftest` を実行し、`selftest.txt` を確認します。テスト通過後、`scripts/package.ps1 -BinaryDirectory <検証済みフォルダー>` に検証したEXEと設定ファイルの所在を指定すると、`artifacts/release` にZIPとチェックサムが生成されます。ライセンスは [MIT](LICENSE) です。
+Windows 11 x64、.NET Framework 4.8以降で `./scripts/build.ps1 -OutputDirectory <新しいフォルダー>` を実行し、生成物と `BUILD-INPUTS.sha256` を保管します。通常権限で `AlienNap.exe --selftest` の終了コードと最新の `selftest.txt` を確認してください。配布時は[公開前チェックリスト](docs/en/release-checklist.md)に従い、実機検証時に別途記録したEXEのSHA-256を指定します。[MITライセンス](LICENSE)を適用しています。

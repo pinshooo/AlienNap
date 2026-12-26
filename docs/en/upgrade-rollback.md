@@ -1,4 +1,16 @@
-# Upgrade to beta.2 and roll back
+# Upgrade and rollback
+
+## Between beta.2 and beta.3
+
+Confirm the monitor is on, wait for the pending record to clear, quit AlienNap and back up the shared data folder before switching. Keep the previous EXE and configuration together in a separate folder. Start one version at a time. Beta.3 keeps beta.2's v2 safety records and matching rules. Check the saved result before running a new test. A mismatch pauses sleep.
+
+### Startup and Stream Deck in either direction
+
+1. Before quitting the old version, note the startup setting and existing action paths. If startup was enabled, turn it off in the old app. Exit and back up as above.
+2. Start only the intended EXE. Verify the version and process path. If you used startup, enable it in that copy. A check mark only indicates that an entry exists. If already checked, turn it off and on again. Leave it off if unused. Verify the running path after the next sign-in.
+3. Update direct Stream Deck actions to the new EXE and working directory, preserving arguments. For shortcuts, run the included `New-StreamDeckShortcuts.ps1` with `-ExePath` pointing to the intended EXE and `-OutputDirectory` pointing to a new folder. Preserve custom brightness options. Retarget each Open action to its new shortcut. Verify targets and arguments before use. Repeat with the old paths on rollback.
+
+Beta.3 stores optional comparison details separately in `display-details.xml`. Beta.2 ignores that file. Preserve it in your backup and keep it private. If reverting to beta.2, verify the selected configuration again in the panel. Never restore a stale pending wake record. The older migration steps below concern beta.2 and earlier versions.
 
 [日本語](../ja/upgrade-rollback.md)
 

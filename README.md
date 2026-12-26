@@ -1,4 +1,6 @@
-# AlienNap 1.4.0-beta.2
+# AlienNap 1.4.0-beta.3
+
+Use the filename of your actual download. Before switching folders, [update Windows startup and Stream Deck](docs/en/upgrade-rollback.md). Beta.3 waits for consistent Windows display information before rechecking saved configurations.
 
 <img src="assets/AlienNap.png" width="96" height="96" alt="AlienNap icon">
 
@@ -13,7 +15,7 @@ AlienNap is a free, portable utility for the **Alienware AW3426DW on Windows 11 
 Find the Windows 11 x64 ZIP and its `.zip.sha256` file on the [Releases page](https://github.com/pinshooo/AlienNap/releases). Compare the SHA-256 from PowerShell with the first field of the checksum file before extracting.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AlienNap-1.4.0-beta.2-Windows11-x64.zip
+Get-FileHash -Algorithm SHA256 .\AlienNap-1.4.0-beta.3-Windows11-x64.zip
 ```
 
 Keep `AlienNap.exe` and `AlienNap.exe.config` together and run the EXE from a directory you trust.
@@ -39,7 +41,9 @@ PowerNap changes the monitor's reported power state. It does not guarantee preve
 
 AlienNap saves up to 20 verified configurations. For example, run a safety check once with an AV receiver on and once with it off. When either saved configuration returns, AlienNap waits for the connection to settle and checks that the monitor identities, EDID, display routes, layout, rotation and scaling match. An unregistered configuration requires a safety check. Unknown or incomplete display information keeps sleep paused.
 
-Open **Verified display configurations** to view names, the target monitor, display count, verification dates and match status. You can rename or delete individual entries, or delete all entries after confirmation. Configurations imported from older settings require a new safety check because the old records lack the current layout or route information. See the [operation guide](docs/en/operation.md).
+Matching beta.2 configurations remain usable without a new safety check. If a restored resolution still shows a mismatch, compare the saved and current values before deleting or retesting. New sleep requests pause when Windows display reports conflict or are incomplete.
+
+Open **Verified display configurations** to view names, the target monitor, display count, verification dates and match status. You can rename or delete individual entries, or delete all entries after confirmation. Incomplete configurations imported from beta.1 or earlier require a new safety check because the old records lack the current layout or route information. See the [operation guide](docs/en/operation.md).
 
 ## Stream Deck and CLI
 
@@ -47,7 +51,7 @@ Use [the Stream Deck and CLI guide](docs/en/stream-deck.md) for commands, exit c
 
 ## Troubleshooting and uninstall
 
-- Upgrading from 1.3.0 or beta.1? Follow the [upgrade and rollback guide](docs/en/upgrade-rollback.md).
+- Upgrading from 1.3.0, beta.1 or beta.2? Follow the [upgrade and rollback guide](docs/en/upgrade-rollback.md).
 - If brightness is unavailable, confirm the monitor is awake, DDC/CI is available, and Windows is in SDR. Select **Redetect / Refresh values**. The app disables brightness writes in HDR or an unknown color state.
 - For pending wake or a failed safety check, see [troubleshooting and removal](docs/en/troubleshooting.md).
 - To uninstall, confirm monitor wake, disable **Start in the tray at Windows sign-in** if enabled, and quit from the tray. Remove the extracted folder. You may keep or remove the per-user data separately after checking for an unresolved wake record.
@@ -56,11 +60,12 @@ Use [the Stream Deck and CLI guide](docs/en/stream-deck.md) for commands, exit c
 
 AlienNap has no telemetry, update checker, or external network features. CLI traffic stays on a local Windows pipe restricted to the same user and interactive session. Settings and logs stay in `%LOCALAPPDATA%\AlienNap`. Logs are minimized in this beta. Older logs and settings can contain local paths and device identities. See [SECURITY.md](SECURITY.md) before sharing diagnostics.
 
+- **Beta.3** passed 645 self-test checks without monitor writes. The guide separates candidate hardware retests from long-run results on the earlier 531-check build. The optional delay accepts 0–86400 seconds and is independent of wall-clock adjustments. Invalid edits are discarded. Keep `display-details.xml` private because it contains persistent device digests. See [verification and limitations](docs/en/operation.md#verification-and-known-limitations).
 - **Beta.2 hardware:** The maintainer reported about two days of ordinary use without issues. The safety check, recovery after ending the app or the helper, saved receiver configurations after switching and restart, and CLI Sleep/Wake overlap passed. Ordinary lock caused no new Off, and lock during an outstanding Sleep rejected the request. A receiver-switching trial during Sleep canceled Off before sending and confirmed wake. The precise topology notification receipt time remains unverified. See the [hardware results](docs/en/operation.md#verification-and-known-limitations).
-- **Receiver switching after Off:** The monitor stayed off until the screen saver ended, then power On and 30% brightness were confirmed, following the intended behavior.
+- **Beta.2 receiver switching after Off:** The monitor stayed off until the screen saver ended, then power On and 30% brightness were confirmed, following the intended behavior.
 - **Beta.1 hardware:** The maintainer verified both UI languages, Stream Deck integration, and automatic off and wake.
 - **Beta.2 self-tests:** 366 checks passed on the same executable as the hardware-used build. The fixtures perform no monitor writes. See the [operation guide](docs/en/operation.md#verification-and-known-limitations) for remaining hardware checks and limitations.
 
 ## Build and license
 
-Run `scripts/build.ps1` on Windows 11 x64 with .NET Framework 4.8 or later. Run `AlienNap.exe --selftest` from the built folder, then read `selftest.txt`. After the tests pass, run `scripts/package.ps1 -BinaryDirectory <tested-folder>` with the folder that contains the tested EXE and its configuration. The ZIP and checksum appear in `artifacts/release`. See the [MIT License](LICENSE).
+On Windows 11 x64 with .NET Framework 4.8 or later, run `./scripts/build.ps1 -OutputDirectory <fresh-folder>`. Keep the outputs with `BUILD-INPUTS.sha256`. Run `AlienNap.exe --selftest` as a standard user and check the exit code and fresh `selftest.txt`. When packaging, follow the [release checklist](docs/en/release-checklist.md) and supply the EXE digest recorded separately during hardware validation. See the [MIT License](LICENSE).

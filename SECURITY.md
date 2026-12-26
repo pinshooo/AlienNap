@@ -30,9 +30,9 @@ IPCは相手のEXEパスを照合します。常駐側とCLIで、実際の展�
 
 ## Verification scope
 
-The 366 self-tests cover command parsing and timeouts, isolated named pipes and child processes, mutex contention and access denial, watch-helper recovery and disarm, pre-write sleep cancellation, lock/disconnect state transitions, concurrent log rotation, settings migration, display-route matching and rejection of incomplete enumeration, recovery readback retries, and icon loading. The fixtures perform no DDC writes. Review the [verification and known limitations](docs/en/operation.md#verification-and-known-limitations) for the current hardware scope.
+The final beta.3 candidate passed 645 checks without monitor writes. The earlier beta.3 build used for hardware tests passed 531. The 366 beta.2 checks cover command parsing and timeouts, isolated named pipes and child processes, mutex contention and access denial, watch-helper recovery and disarm, pre-write sleep cancellation, lock/disconnect state transitions, concurrent log rotation, settings migration, display-route matching and rejection of incomplete enumeration, recovery readback retries, and icon loading. The fixtures perform no DDC writes. Review the [verification and known limitations](docs/en/operation.md#verification-and-known-limitations) for the current hardware scope.
 
-366件の自己テストはCLIの構文とタイムアウト、隔離したパイプと子プロセス、排他とアクセス拒否、独立復帰監視と解除、消灯直前の取り消し、ロック・セッション離脱の状態遷移、ログの同時回転、設定移行、疑似データによる表示経路照合・不完全な列挙の拒否・復帰後の再試行、アイコンの読み込みを確認します。DDC書き込みは行いません。実機確認の状況は[検証範囲と既知の制限](docs/ja/operation.md#検証範囲と既知の制限)を参照してください。
+beta.3最終候補ではモニター書き込みなしで645件に合格しました。実機試験に使用した修正前のbeta.3は531件です。beta.2の366件の自己テストはCLIの構文とタイムアウト、隔離したパイプと子プロセス、排他とアクセス拒否、独立復帰監視と解除、消灯直前の取り消し、ロック・セッション離脱の状態遷移、ログの同時回転、設定移行、疑似データによる表示経路照合・不完全な列挙の拒否・復帰後の再試行、アイコンの読み込みを確認します。DDC書き込みは行いません。実機確認の状況は[検証範囲と既知の制限](docs/ja/operation.md#検証範囲と既知の制限)を参照してください。
 
 ## Reporting
 

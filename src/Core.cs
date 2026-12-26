@@ -156,6 +156,9 @@ static class Store {
   string requestId;
   return ReadPending(path,out requestId);
  }
+ internal static bool ValidRequestId(string id){
+  return id!=null&&id.Length==32&&id.All(Uri.IsHexDigit);
+ }
  internal static string ReadPending(string path,out string requestId){
   requestId=null;
   try{
@@ -164,8 +167,7 @@ static class Store {
    if(sep<0)return record; // beta.1 stored only the identity.
    string identity=record.Substring(0,sep);
    string id=record.Substring(sep+1);
-   Guid parsed;
-   if(!Worker.ValidIdentity(identity)||!Guid.TryParseExact(id,"N",out parsed))return "";
+   if(!Worker.ValidIdentity(identity)||!ValidRequestId(id))return "";
    requestId=id;
    return identity;
   }
@@ -185,8 +187,7 @@ static class Store {
  }
  internal static void WritePending(string path,string identity,string requestId=null){
   if(!Worker.ValidIdentity(identity))throw new ArgumentException(UiLanguage.Text("消灯するモニターの識別子が無効です。"));
-  Guid parsed;
-  if(requestId!=null&&!Guid.TryParseExact(requestId,"N",out parsed))throw new ArgumentException("Invalid sleep request ID.");
+  if(requestId!=null&&!ValidRequestId(requestId))throw new ArgumentException("Invalid sleep request ID.");
   WithPendingLock(path,()=>WritePendingFile(path,identity+(requestId==null?"":"\n"+requestId)));
  }
  static void WritePendingFile(string path,string record){
@@ -235,7 +236,7 @@ static class Client {
  public static void SetSessionEnding(bool ending){sessionEnding=ending;}
  public static void WakeBeforeSessionEnd(string identity,int budget,string requestId){
   if(!Worker.ValidIdentity(identity))return;
-  WakeBeforeSessionEnd(budget,remaining=>Run("wake",identity,0,remaining,false,requestId:requestId),e=>Store.Log(UiLanguage.Text("セッション終了時の復帰: ")+Store.FormatException(e)));
+  WakeBeforeSessionEnd(budget,remaining=>Run(requestId==null?"wake-legacy":"wake",identity,0,remaining,false,requestId:requestId),e=>Store.Log(UiLanguage.Text("セッション終了時の復帰: ")+Store.FormatException(e)));
  }
  internal static void WakeBeforeSessionEnd(int budget,Action<int> run,Action<Exception> report){
   var elapsed=Stopwatch.StartNew();
@@ -251,12 +252,21 @@ static class Client {
   });
   attempt.Wait(budget);
  }
+ internal static string WorkerPayload(string command,string identity,int value,int deadline,string requestId,string proof){
+  if(command.Contains("\n")||(identity!=null&&identity.Contains("\n")))throw new ArgumentException("Invalid worker field.");
+  if(requestId!=null&&!Store.ValidRequestId(requestId))throw new ArgumentException("Invalid request ID.");
+  if(proof!=null&&(command!="sleep"||!ProofConfiguration.IsFingerprint(proof)))throw new ArgumentException("Invalid proof.");
+  string payload=command+"\n"+identity+"\n"+value+"\n"+deadline+"\n"+UiLanguage.Selection;
+  if(requestId!=null)payload+="\n"+requestId;
+  if(proof!=null)payload+="\n"+proof;
+  if(!Entry.ValidWorkerFields(payload.Split('\n')))throw new ArgumentException("Invalid worker request.");
+  return payload;
+ }
  public static XElement Run(string command,string identity,int value,int timeout,bool waitAfterKill=true,int deadline=0,string requestId=null,string proof=null){
   if(OperationDeadline.Expired(deadline))throw new IOException("Control request expired.");
    if(command=="sleep"&&SleepCancellation.IsCanceled(requestId))throw new DdcException(DdcFailure.Canceled,UiLanguage.Text("消灯要求が取り消されました。"));
   var elapsed=Stopwatch.StartNew();
-   string payload=command+"\n"+identity+"\n"+value+"\n"+deadline+"\n"+UiLanguage.Selection+"\n"+(requestId??"");
-   if(proof!=null)payload+="\n"+proof;
+  string payload=WorkerPayload(command,identity,value,deadline,requestId,proof);
   using(var p=ChildRequest.Start("worker",payload,true,Math.Min(1500,Math.Max(1,timeout/2)))){
    var output=p.StandardOutput.ReadToEndAsync();var error=p.StandardError.ReadToEndAsync();
    if(!p.WaitForExit(Math.Max(0,timeout-(int)elapsed.ElapsedMilliseconds))){
@@ -336,6 +346,7 @@ sealed class TestGuardian:IDisposable {
 
  public static TestGuardian Start(string identity,bool selftest=false,string token=null){
   token=token??Guid.NewGuid().ToString("N");
+  if(!Store.ValidRequestId(token))throw new ArgumentException("Invalid request ID.");
   var guardian=new TestGuardian();
   try{
    guardian.ready=new EventWaitHandle(false,EventResetMode.ManualReset,Name(token,"ready"));
@@ -352,6 +363,7 @@ sealed class TestGuardian:IDisposable {
  }
 
  public static TestGuardian StartWatch(string identity,string token){
+  if(!Store.ValidRequestId(token))throw new ArgumentException("Invalid request ID.");
   var guardian=new TestGuardian{WatchMode=true};
   try{
    guardian.ready=new EventWaitHandle(false,EventResetMode.ManualReset,Name(token,"ready"));
@@ -382,8 +394,7 @@ sealed class TestGuardian:IDisposable {
  }
 
  internal static bool IsArmed(string token){
-  Guid parsed;
-  if(!Guid.TryParseExact(token,"N",out parsed))return false;
+  if(!Store.ValidRequestId(token))return false;
   try{
    using(var life=Mutex.OpenExisting(Name(token,"life"),MutexRightsForHealth)){
     if(!LocalBoundary.Acquire(life,0))return true;
@@ -397,8 +408,7 @@ sealed class TestGuardian:IDisposable {
   System.Security.AccessControl.MutexRights.Synchronize|System.Security.AccessControl.MutexRights.Modify;
 
  internal static int Run(string token,int parentTimeout,int delay,int retryDelay,Func<bool> recover){
-  Guid parsed;
-  if(!Guid.TryParseExact(token,"N",out parsed))return 1;
+  if(!Store.ValidRequestId(token))return 1;
   try{
    using(var life=new Mutex(false,Name(token,"life")))
    using(var ready=EventWaitHandle.OpenExisting(Name(token,"ready")))
@@ -420,9 +430,51 @@ sealed class TestGuardian:IDisposable {
   }catch(WaitHandleCannotBeOpenedException){return 1;}
  }
 
+ enum PendingCheck { Current, Stale, Unreadable }
+ const int RecordBudgetMs=2000;
+ static readonly int[] RecordRetryMs={200,400,800};
+
+ static PendingCheck CheckPending(Func<bool> stillPending){
+  try{return stillPending()?PendingCheck.Current:PendingCheck.Stale;}
+  catch(IOException){return PendingCheck.Unreadable;}
+  catch(UnauthorizedAccessException){return PendingCheck.Unreadable;}
+  catch(System.Security.SecurityException){return PendingCheck.Unreadable;}
+ }
+
+ static int RecoverAfterExit(WaitHandle aborted,int retryDelay,Func<bool> stillPending,Func<int,bool> recover){
+  // Share the read budget across all attempts, separate from the existing DDC timeouts.
+  var readTime=new Stopwatch();
+  int retries=0;
+  for(int attempt=0;attempt<3;attempt++){
+   readTime.Start();
+   while(true){
+    if(aborted.WaitOne(0))return 2;
+    int remaining=(int)Math.Max(0,RecordBudgetMs-readTime.ElapsedMilliseconds);
+    if(remaining==0)return 1;
+    // Only the read runs in the background. A late result can never dispatch a wake.
+    var read=Task.Run(()=>CheckPending(stillPending));
+    int signal=WaitHandle.WaitAny(new[]{aborted,((IAsyncResult)read).AsyncWaitHandle},remaining);
+    if(signal==0)return 2;
+    if(signal==WaitHandle.WaitTimeout)return 1;
+    PendingCheck result;
+    using(read)result=read.GetAwaiter().GetResult();
+    if(result==PendingCheck.Stale||aborted.WaitOne(0))return 2;
+    remaining=(int)Math.Max(0,RecordBudgetMs-readTime.ElapsedMilliseconds);
+    if(remaining==0)return 1;
+    if(result==PendingCheck.Current)break;
+    if(retries>=RecordRetryMs.Length)return 1;
+    if(aborted.WaitOne(Math.Min(remaining,RecordRetryMs[retries++])))return 2;
+   }
+   readTime.Stop();
+   if(aborted.WaitOne(0))return 2;
+   if(recover(attempt))return 0;
+   if(attempt<2&&aborted.WaitOne(retryDelay))return 2;
+  }
+  return 1;
+ }
+
  internal static int RunWatch(string token,WaitHandle parentExited,int delay,int retryDelay,Func<bool> stillPending,Func<int,bool> recover){
-  Guid parsed;
-  if(parentExited==null||!Guid.TryParseExact(token,"N",out parsed))return 1;
+  if(parentExited==null||stillPending==null||!Store.ValidRequestId(token))return 1;
   try{
    using(var life=new Mutex(false,Name(token,"life")))
    using(var ready=EventWaitHandle.OpenExisting(Name(token,"ready")))
@@ -433,14 +485,8 @@ sealed class TestGuardian:IDisposable {
     ready.Set();
     // Wait with zero polling until disarmed on normal wake/cancel or parent process termination.
     if(WaitHandle.WaitAny(new WaitHandle[]{aborted,parentExited})==0)return 2;
-    if(delay>0)Thread.Sleep(delay);
-    if(stillPending!=null&&!stillPending())return 2;
-    for(int attempt=0;attempt<3;attempt++){
-     if(stillPending!=null&&!stillPending())return 2;
-     if(recover(attempt))return 0;
-     if(attempt<2&&retryDelay>0)Thread.Sleep(retryDelay);
-    }
-    return 1;
+    if(aborted.WaitOne(delay))return 2;
+    return RecoverAfterExit(aborted,retryDelay,stillPending,recover);
     }finally{life.ReleaseMutex();}
    }
   }catch(WaitHandleCannotBeOpenedException){return 1;}

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
@@ -35,7 +35,7 @@ namespace AlienNap {
    foreach(var monitor in monitors){
     string id=(string)monitor.Attribute("identity"), display=(string)monitor.Attribute("gdi"), color=(string)monitor.Attribute("color");
     int coordinate,width,height,rotation,scaling;
-    if(!HasEdid(id)||!ids.Add(id)||string.IsNullOrEmpty(display)||!displays.Add(display)||
+    if(!HasEdid(id)||DisplayModes.Problem(monitor)!=null||!ids.Add(id)||string.IsNullOrEmpty(display)||!displays.Add(display)||
       !int.TryParse((string)monitor.Attribute("x"),out coordinate)||!int.TryParse((string)monitor.Attribute("y"),out coordinate)||
       !int.TryParse((string)monitor.Attribute("width"),out width)||width<=0||
       !int.TryParse((string)monitor.Attribute("height"),out height)||height<=0||!KnownColor(color)||
